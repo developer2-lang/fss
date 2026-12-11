@@ -5419,7 +5419,7 @@ PAGES.cashflow = {
     const accountBalanceCells = (accountNode: any) => {
       const balanceCell = (balance: number | null, from: string, to: string, label: string, isTotal = false) => {
         const amount = Number(balance) || 0;
-        const direction = amount > 0 ? 'in' : amount < 0 ? 'out' : 'zero';
+        const direction = amount === 0 ? 'zero' : 'in';
         return `<td class="num acc-balance-cell ${direction} ${isTotal ? 'tot-c' : ''}"
           data-acc-id="${esc(accountNode.id)}"
           data-period-from="${esc(from)}"
