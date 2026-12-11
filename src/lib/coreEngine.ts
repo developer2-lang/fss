@@ -997,7 +997,8 @@ const api = {
     if (col === 'pis' && Calc.live().some(e => e.piId === id)) throw new Error('Receipts are linked to this PI. Cancel it instead.');
     const deleteHandler = typeof window !== 'undefined' && (window as any)[col === 'orders' ? '__supabaseDeleteOrder' : '__supabaseDeletePI'];
     if (typeof deleteHandler === 'function') {
-      const deleted = await deleteHandler(r.supabase_id || r.id || (col === 'orders' ? r.orderNo : r.piNo));
+      const deleteRef = r.supabase_id || (col === 'orders' ? r.orderNo : r.piNo) || r.id;
+      const deleted = await deleteHandler(deleteRef);
       if (deleted !== true) throw new Error(`Could not delete ${col === 'orders' ? 'order' : 'proforma invoice'} from Supabase.`);
     }
     Object.assign(r, { deleted: true, deletedBy: api.me().id, deletedAt: nowISO() });
@@ -1788,6 +1789,22 @@ const userName = id => (Store.data.users.find(u => u.id === id) || {}).name || '
 const typeChip = t => `<span class="chip ${t}">${TYPE_LABEL[t]}</span>`;
 const amtClass = e => e.type === 'inflow' ? 'in' : e.type === 'outflow' ? 'out' : 'xfer';
 const signedAmt = e => (e.type === 'inflow' ? '+' : e.type === 'outflow' ? '−' : '') + money(e.amount);
+function ledgerTransferDirection(e) {
+  if (e.type !== 'transfer') return e.type === 'inflow' ? 'in' : 'out';
+  const selected = S.ledger.accountId;
+  if (selected) {
+    const target = (Store.data.accounts || []).find(a => a.id === selected || a.supabase_id === selected);
+    const matches = id => id != null && (String(id) === String(selected) || Boolean(target?.supabase_id && String(id) === String(target.supabase_id)));
+    const targetName = String(target?.name || selected).trim().toLowerCase();
+    const fromName = String(e.transferFromAccountName || e.transfer_from_account_name || '').trim().toLowerCase();
+    const toName = String(e.transferToAccountName || e.transfer_to_account_name || '').trim().toLowerCase();
+    if (matches(e.toAccountId)) return 'in';
+    if (matches(e.accountId)) return 'out';
+    if (toName && toName === targetName) return 'in';
+    if (fromName && fromName === targetName) return 'out';
+  }
+  return 'out';
+}
 function entryTitle(e) {
   if (e.type === 'transfer') return 'Transfer';
   const cName = e.categoryName || (typeof nameOf === 'function' ? nameOf('categories', e.categoryId) : '');
@@ -4596,29 +4613,6 @@ PAGES.cashflow = {
       ? getAllTransactions()
       : (Array.isArray(Store.data?.cashflowEntries) ? Store.data.cashflowEntries : Calc.inRange(fyF, lastTo));
     const transferThrough = lastTo < TODAY ? lastTo : TODAY;
-    const transferEntries = transactionEntries.filter((entry: any) => {
-      const date = String(entry.date || entry.transaction_date || '').slice(0, 10);
-      return String(entry.type || entry.transaction_type || '').toLowerCase() === 'transfer' &&
-        !entry.deleted && !String(entry.status || '').toLowerCase().includes('cancel') &&
-        date >= fyF && date <= transferThrough;
-    });
-    const accountTransferInTotal = (accountNode: any, from: string, to: string) => {
-      const account = api.get('accounts', accountNode.id);
-      const accountIds = new Set([accountNode.id, account?.supabase_id].filter(Boolean).map(String));
-      const normalizeAccountName = (value: any) =>
-        String(value || '').trim().toLowerCase().replace(/[–—]/g, '-').replace(/\s+/g, ' ');
-      const accountName = normalizeAccountName(account?.name || accountNode.label);
-      return sum(transferEntries.filter((entry: any) => {
-        const date = String(entry.date || entry.transaction_date || '').slice(0, 10);
-        if (date < from || date > to) return false;
-        const destinationId = entry.toAccountId ?? entry.to_account_id ?? entry.transfer_to_account_id;
-        const destinationName = normalizeAccountName(
-          entry.transferToAccountName || entry.transfer_to_account_name || entry.toAccountName
-        );
-        return (destinationId != null && accountIds.has(String(destinationId))) ||
-          Boolean(destinationName && destinationName === accountName);
-      }), (entry: any) => Math.abs(Number(entry.amount ?? entry.netCash ?? entry.net_cash ?? entry.taxable) || 0));
-    };
     const ents = transactionEntries.filter((entry: any) =>
       !entry.deleted && !String(entry.status || '').toLowerCase().includes('cancel') &&
       entry.date >= fyF && entry.date <= lastTo && entry.type !== 'transfer'
@@ -5091,16 +5085,20 @@ PAGES.cashflow = {
       })
     };
     accNode.vals = periods.map((_, i) => sum(accNode.children, (c: any) => c.vals[i]));
-    if (typeof window !== 'undefined' && typeof (window as any).__syncByAccountTransfer === 'function' && accNode.children.length > 0) {
+    if (C.period === 'monthly' && typeof window !== 'undefined' && typeof (window as any).__syncByAccountTransfer === 'function' && accNode.children.length > 0) {
       const transferMonthRows = accNode.children.map((account: any) => {
         const values: Record<string, number | null> = { jan: null, feb: null, mar: null, apr: null, may: null, jun: null, jul: null, aug: null, sep: null, oct: null, nov: null, dec: null };
         const monthName: Record<string, string> = { '01': 'jan', '02': 'feb', '03': 'mar', '04': 'apr', '05': 'may', '06': 'jun', '07': 'jul', '08': 'aug', '09': 'sep', '10': 'oct', '11': 'nov', '12': 'dec' };
         periods.forEach((period: any, index: number) => {
-          const month = monthName[String(period.to || '').slice(5, 7)];
-          if (month) values[month] = account.vals[index] ?? null;
+          (period.months || []).forEach((yearMonth: string) => {
+            const month = monthName[yearMonth.slice(5, 7)];
+            if (!month) return;
+            const balance = Number(account.vals[index]);
+            values[month] = Number.isFinite(balance) ? Math.round(balance * 100) / 100 : 0;
+          });
         });
-        const latestValue = periods.length ? account.vals[periods.length - 1] ?? null : null;
-        return { bank_name: account.label, ...values, fy_to_date: latestValue, shares: null };
+        const fyToDate = Math.round(Calc.balance(account.id, transferThrough) * 100) / 100;
+        return { bank_name: account.label, ...values, fy_to_date: fyToDate, shares: null };
       });
       void (window as any).__syncByAccountTransfer(transferMonthRows);
     }
@@ -5418,20 +5416,21 @@ PAGES.cashflow = {
     }).join('')
       + `<td class="num tot-c" ${n.drill ? drillAttr(type, n.drill, fyF, lastTo) : ''}>${money(sum(n.vals))}</td><td class="num share"><span class="${depth ? 'faint' : 'muted'}">${fmtPct(pct(sum(n.vals), base))}</span></td>`;
     const balCells = vals => periods.map((p, i) => `<td class="num ${p.cur ? 'cur' : ''} ${vals[i] < 0 ? 'out' : ''}">${money(vals[i])}</td>`).join('') + '<td class="num tot-c"></td><td></td>';
-    const accountTransferInCells = (accountNode: any) => {
-      const transferCell = (from: string, to: string, label: string, isTotal = false) => {
-        const total = accountTransferInTotal(accountNode, from, to);
-        return `<td class="num acc-transfer-in-cell in ${isTotal ? 'tot-c' : ''}"
+    const accountBalanceCells = (accountNode: any) => {
+      const balanceCell = (balance: number | null, from: string, to: string, label: string, isTotal = false) => {
+        const amount = Number(balance) || 0;
+        const direction = amount > 0 ? 'in' : amount < 0 ? 'out' : 'zero';
+        return `<td class="num acc-balance-cell ${direction} ${isTotal ? 'tot-c' : ''}"
           data-acc-id="${esc(accountNode.id)}"
           data-period-from="${esc(from)}"
           data-period-to="${esc(to)}"
-          title="Click to view ${esc(accountNode.label)} transfers received ${esc(label)}"
-          style="cursor:pointer;"><button type="button" aria-label="${esc(accountNode.label)} transfers received ${esc(label)}" style="display:block;width:100%;border:0;background:none;color:inherit;padding:0;text-align:right;font:inherit;cursor:pointer;">${money(total)}</button></td>`;
+          title="Click to view ${esc(accountNode.label)} activity ${esc(label)}"
+          style="cursor:pointer;"><button type="button" aria-label="${esc(accountNode.label)} balance ${esc(label)}" style="display:block;width:100%;border:0;background:none;color:inherit;padding:0;text-align:right;font:inherit;cursor:pointer;">${money(amount)}</button></td>`;
       };
-      return periods.map((period: any) =>
-        transferCell(period.from, period.to < TODAY ? period.to : TODAY, period.label)
+      return periods.map((period: any, index: number) =>
+        balanceCell(accountNode.vals[index], period.from, period.to < TODAY ? period.to : TODAY, period.label)
       ).join('') +
-        transferCell(fyF, transferThrough, 'FY to date', true) +
+        balanceCell(Calc.balance(accountNode.id, transferThrough), fyF, transferThrough, 'FY to date', true) +
         '<td class="num share"></td>';
     };
     const secRow = (label, vals, total, cls) => `<tr class="sec ${cls}"><td>${label}</td>${vals.map((v, i) => `<td class="num ${periods[i].cur ? 'cur' : ''}">${money(v)}</td>`).join('')}<td class="num tot-c">${money(total)}</td><td class="num share">${fmtPct(total > 0 ? 100 : 0)}</td></tr>`;
@@ -5453,9 +5452,9 @@ PAGES.cashflow = {
         <tr class="net"><td>Net cashflow</td>${periods.map((p, i) => `<td class="num ${p.cur ? 'cur' : ''} ${netCashFlow[i] >= 0 ? 'in' : 'out'}">${money(netCashFlow[i], { sign: true })}</td>`).join('')}<td class="num tot-c ${NET >= 0 ? 'in' : 'out'}">${money(NET, { sign: true })}</td><td></td></tr>
         <tr class="bal"><td>Closing balance</td>${balCells(closing)}</tr>
         <tr class="d0 node ${accOpen ? 'is-open' : ''}"><td><button class="tw ${accOpen ? 'open' : ''}" data-act="tree" data-k="${accNode.key}">${icon('chev')}<span>By account</span><span class="tw-n">${accNode.children.length}</span></button></td>${periods.map(() => '<td></td>').join('')}<td></td><td></td></tr>
-        ${accOpen ? accNode.children.map(a => `<tr class="d1 leaf"><td><span class="tw-leaf">${esc(a.label)}</span></td>${accountTransferInCells(a)}</tr>`).join('') : ''}
+        ${accOpen ? accNode.children.map(a => `<tr class="d1 leaf"><td><span class="tw-leaf">${esc(a.label)}</span></td>${accountBalanceCells(a)}</tr>`).join('') : ''}
       </tbody></table></div></div>
-      <div class="muted" style="font-size:12px;margin-top:10px">Net cash after GST and TDS. The By account rows show transfers received in each displayed period; FY to date shows the total received during this financial year. Months that haven't started are hidden. Click a By account amount to see the incoming transfers for that period.</div>
+      <div class="muted" style="font-size:12px;margin-top:10px">Net cash after GST and TDS. By account shows each account's balance at the end of the displayed period, including transfer deductions from the source and additions to the destination. FY to date shows the balance as of the period end. Months that haven't started are hidden. Click a balance to view that account's activity for the period.</div>
       ${renderByAccountCreditedDebitedHTML()}`;
   },
 };
@@ -7985,17 +7984,15 @@ function bindGlobal() {
     });
   });
   document.addEventListener('click', (ev: any) => {
-    const transferInCell = ev.target?.closest?.('td.acc-transfer-in-cell');
-    if (transferInCell) {
-      const accountId = transferInCell.dataset.accId || '';
+    const balanceCell = ev.target?.closest?.('td.acc-balance-cell');
+    if (balanceCell) {
+      const accountId = balanceCell.dataset.accId || '';
       if (!accountId) return;
       go('ledger', {
         ...LEDGER_RESET(),
         accountId,
-        type: 'transfer',
-        transferDirection: 'in',
-        from: transferInCell.dataset.periodFrom || '',
-        to: transferInCell.dataset.periodTo || ''
+        from: balanceCell.dataset.periodFrom || '',
+        to: balanceCell.dataset.periodTo || ''
       });
       return;
     }
@@ -8864,8 +8861,22 @@ Object.assign(ACT, {
     }
 
     const displayedOrders = orderIds.map(id => api.get('orders', id)).filter(o => o && !o.deleted);
+    const remoteLinkedOrderIds = new Set<string>();
+    const loadLinkedOrderIds = typeof window !== 'undefined' && (window as any).__supabaseLoadOrderIdsWithPIs;
+    if (typeof loadLinkedOrderIds === 'function') {
+      try {
+        for (const id of await loadLinkedOrderIds()) remoteLinkedOrderIds.add(String(id));
+      } catch (err) {
+        return toast(`Could not check orders for linked PIs: ${err instanceof Error ? err.message : 'unknown error'}`, 'error');
+      }
+    }
+
     const ordersWithPIs = new Set(api.list('pis').map(p => p.orderId));
-    const deletableOrders = displayedOrders.filter(o => !ordersWithPIs.has(o.id));
+    const deletableOrders = displayedOrders.filter(o =>
+      !ordersWithPIs.has(o.id) &&
+      !remoteLinkedOrderIds.has(String(o.supabase_id || '')) &&
+      !remoteLinkedOrderIds.has(String(o.id || ''))
+    );
     const skippedCount = displayedOrders.length - deletableOrders.length;
     if (!deletableOrders.length) return toast('None of the displayed orders can be deleted. Orders with PIs must be cancelled instead.', 'error');
 

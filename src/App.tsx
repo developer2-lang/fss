@@ -177,9 +177,12 @@ function applyLocalTransferBalance(
     if (!account) return;
     account.balanceByMonth = account.balanceByMonth || {};
     account.monthlyBalances = account.monthlyBalances || {};
-    account.balanceByMonth[month] = Number(account.balanceByMonth[month] ?? 0) + delta;
+    const currentMonth = monthKeys[new Date().getMonth()];
+    const currentBalance = account.balanceByMonth[month] ?? (month === currentMonth ? account.balanceToday : null);
+    const balance = Number(currentBalance);
+    account.balanceByMonth[month] = (Number.isFinite(balance) ? balance : 0) + delta;
     account.monthlyBalances[month] = account.balanceByMonth[month];
-    if (month === monthKeys[new Date().getMonth()]) {
+    if (month === currentMonth) {
       account.balanceToday = account.balanceByMonth[month];
     }
   };
@@ -3142,6 +3145,11 @@ export const App: React.FC = () => {
         return ok;
       };
 
+      (window as any).__supabaseLoadOrderIdsWithPIs = async () => {
+        if (!isSupabaseConfigured) throw new Error('Supabase is not configured.');
+        return SupabaseService.loadOrderIdsWithPIs();
+      };
+
       // 10b. Register global Supabase proforma invoice saver for the core UI form
       (window as any).__supabaseSavePI = async (piData: any) => {
         if (!isSupabaseConfigured) {
@@ -4607,6 +4615,7 @@ export const App: React.FC = () => {
       delete (window as any).__supabaseDeleteCategory;
       delete (window as any).__supabaseSaveOrder;
       delete (window as any).__supabaseDeleteOrder;
+      delete (window as any).__supabaseLoadOrderIdsWithPIs;
       delete (window as any).__supabaseSavePI;
       delete (window as any).__supabaseDeletePI;
       delete (window as any).__supabaseDeleteAllPIs;

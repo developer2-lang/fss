@@ -777,7 +777,7 @@ let byAccountCreditedDebitedWritable: boolean | null = null;
 
 function normalizeByAccountTransferName(value: any): string {
   return String(value || '')
-    .replace(/[â€“â€”]/g, '-')
+    .replace(/[–—]/g, '-')
     .replace(/\s+/g, ' ')
     .trim()
     .toLowerCase();
@@ -4185,6 +4185,16 @@ export const SupabaseService = {
     }
   },
 
+  async loadOrderIdsWithPIs(): Promise<string[]> {
+    if (!supabase) throw new Error('Supabase is not configured.');
+    const { data, error } = await supabase
+      .from('proforma_invoices')
+      .select('order_po_id')
+      .not('order_po_id', 'is', null);
+    if (error) throw new Error(`Could not check linked proforma invoices: ${error.message}`);
+    return [...new Set((data || []).map((row: any) => String(row.order_po_id)).filter(Boolean))];
+  },
+
   async syncOrderBooksFromUi(
     rows: Array<Record<string, any>>
   ): Promise<void> {
@@ -4200,40 +4210,44 @@ export const SupabaseService = {
    * Deletes an order from fss_table_order_po (cascades to departments, payment terms, details)
    */
   async deleteOrder(orderIdOrNo: string | number): Promise<boolean> {
-    if (!supabase) return false;
+    if (!supabase) throw new Error('Supabase is not configured; the order was not deleted.');
     try {
       const idStr = String(orderIdOrNo);
       const isUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(idStr);
-      let lookup = supabase.from('fss_table_order_po').select('id');
-      lookup = isUUID ? lookup.eq('id', idStr) : lookup.eq('po_number', idStr);
-      const { data: orders, error: lookupError } = await lookup;
+      const findOrder = () => {
+        let query = supabase.from('fss_table_order_po').select('id');
+        query = isUUID ? query.eq('id', idStr) : query.eq('po_number', idStr);
+        return query.maybeSingle();
+      };
+      const { data: order, error: lookupError } = await findOrder();
       if (lookupError) throw new Error(`Could not find order in fss_table_order_po: ${lookupError.message}`);
-      if (!orders?.length) return false;
-      const ids = orders.map((order: any) => order.id);
+      if (!order) return true;
 
-      const childDeletes = await Promise.all([
-        supabase.from('fss_table_order_departments').delete().in('order_po_id', ids),
-        supabase.from('fss_table_order_payment_terms').delete().in('order_po_id', ids),
-        supabase.from('fss_table_order_details').delete().in('order_po_id', ids)
-      ]);
-      const childError = childDeletes.find(result => result.error)?.error;
-      if (childError) throw new Error(`Could not delete order details from Supabase: ${childError.message}`);
+      const { data: linkedPIs, error: linkedPIError } = await supabase
+        .from('proforma_invoices')
+        .select('pi_number')
+        .eq('order_po_id', order.id);
+      if (linkedPIError) throw new Error(`Could not check linked proforma invoices: ${linkedPIError.message}`);
+      if (linkedPIs?.length) {
+        const piNumbers = linkedPIs.map((pi: any) => pi.pi_number).filter(Boolean).join(', ');
+        throw new Error(`Cannot delete this order because it has linked proforma invoice${linkedPIs.length === 1 ? '' : 's'}${piNumbers ? ` (${piNumbers})` : ''}. Delete the PI first or cancel the order.`);
+      }
 
       const { data, error } = await supabase
         .from('fss_table_order_po')
         .delete()
-        .in('id', ids)
+        .eq('id', order.id)
         .select('id');
-      if (error) {
-        throw new Error(`Could not delete order from fss_table_order_po: ${error.message}`);
-      }
-      if (!data?.length) return false;
-      if (!data?.length) return false;
+      if (error) throw new Error(`Could not delete order from fss_table_order_po: ${error.message}`);
+      if (data?.length) return true;
 
+      const { data: remainingOrder, error: verifyError } = await findOrder();
+      if (verifyError) throw new Error(`Could not verify order deletion in Supabase: ${verifyError.message}`);
+      if (remainingOrder) throw new Error('Supabase did not delete the order; the row still exists.');
       return true;
     } catch (err) {
       console.error('Exception deleting order from Supabase:', err);
-      return false;
+      throw err;
     }
   },
 
@@ -4331,28 +4345,69 @@ export const SupabaseService = {
     const piNumber = String(piData.piNo || piData.pi_number || '').trim();
     if (!piNumber) throw new Error('A PI number is required to save the proforma invoice.');
 
-    // Resolve order_po_id
+    // Resolve the selected order to the canonical row in Supabase.
     let orderPoId: string | null = null;
     const orders = (ordersList && ordersList.length > 0)
       ? ordersList
       : (typeof window !== 'undefined' && ((window as any).Store?.data?.orders || (window as any).IuovaCore?.Store?.data?.orders || [])) || [];
 
-    if (piData.orderId) {
-      if (isUUID(piData.orderId)) {
-        orderPoId = piData.orderId;
-      } else {
-        const ord = orders.find((o: any) => o.id === piData.orderId || o.orderNo === piData.orderId || o.po_number === piData.orderId);
-        if (ord) {
-          if (ord.supabase_id && isUUID(ord.supabase_id)) {
-            orderPoId = ord.supabase_id;
-          } else if (ord.id && isUUID(ord.id)) {
-            orderPoId = ord.id;
-          }
+    const requestedOrderRef = String(piData.orderId || piData.order_po_id || '').trim();
+    const selectedOrder = orders.find((order: any) =>
+      [order.id, order.supabase_id, order.orderNo, order.po_number]
+        .some(value => String(value ?? '').trim() === requestedOrderRef)
+    );
+    const orderNumber = String(
+      selectedOrder?.orderNo ||
+      selectedOrder?.po_number ||
+      (!isUUID(piData.orderId) ? piData.orderId : '') ||
+      ''
+    ).trim();
+
+    if (orderNumber) {
+      const { data: matchingOrder, error: orderLookupError } = await supabase
+        .from('fss_table_order_po')
+        .select('id')
+        .eq('po_number', orderNumber)
+        .maybeSingle();
+      if (orderLookupError) {
+        throw new Error(`Could not verify the selected order in Supabase: ${orderLookupError.message}`);
+      }
+      if (matchingOrder?.id) orderPoId = matchingOrder.id;
+    }
+
+    if (!orderPoId && selectedOrder && orderNumber) {
+      const orderToSave = { ...selectedOrder };
+      delete orderToSave.supabase_id;
+      const savedOrder = await this.saveOrder(orderToSave);
+      if (savedOrder?.id && isUUID(savedOrder.id)) orderPoId = savedOrder.id;
+    }
+
+    if (!orderPoId && !orderNumber) {
+      const candidateIds = [
+        selectedOrder?.supabase_id,
+        piData.order_po_id,
+        piData.orderId,
+        selectedOrder?.id
+      ].filter((value, index, values) => isUUID(value) && values.indexOf(value) === index);
+
+      for (const candidateId of candidateIds) {
+        const { data: matchingOrder, error: orderLookupError } = await supabase
+          .from('fss_table_order_po')
+          .select('id')
+          .eq('id', candidateId)
+          .maybeSingle();
+        if (orderLookupError) {
+          throw new Error(`Could not verify the selected order in Supabase: ${orderLookupError.message}`);
+        }
+        if (matchingOrder?.id) {
+          orderPoId = matchingOrder.id;
+          break;
         }
       }
     }
-    if (!orderPoId && piData.order_po_id && isUUID(piData.order_po_id)) {
-      orderPoId = piData.order_po_id;
+
+    if (requestedOrderRef && !orderPoId) {
+      throw new Error('The selected order could not be saved or found in Supabase. Save or sync the order before saving this PI.');
     }
 
     const preGstAmount = Number(piData.taxable ?? piData.pre_gst_amount ?? 0);
@@ -4458,25 +4513,33 @@ export const SupabaseService = {
    * Deletes a proforma invoice from fss.proforma_invoices
    */
   async deleteProformaInvoice(piIdOrNo: string | number): Promise<boolean> {
-    if (!supabase) return false;
+    if (!supabase) throw new Error('Supabase is not configured; the proforma invoice was not deleted.');
     try {
       const idStr = String(piIdOrNo);
       const isUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(idStr);
-      let query = supabase.from('proforma_invoices').delete();
-      if (isUUID) {
-        query = query.eq('id', idStr);
-      } else {
-        query = query.eq('pi_number', idStr);
-      }
-      const { data, error } = await query.select('id');
-      if (error) {
-        console.error('Error deleting proforma invoice from Supabase:', error);
-        return false;
-      }
-      return Boolean(data?.length);
+      const findPI = () => {
+        let query = supabase.from('proforma_invoices').select('id');
+        query = isUUID ? query.eq('id', idStr) : query.eq('pi_number', idStr);
+        return query.maybeSingle();
+      };
+
+      const { data: existingPI, error: lookupError } = await findPI();
+      if (lookupError) throw new Error(`Could not find PI in Supabase: ${lookupError.message}`);
+      if (!existingPI) return true;
+
+      let deleteQuery = supabase.from('proforma_invoices').delete();
+      deleteQuery = isUUID ? deleteQuery.eq('id', idStr) : deleteQuery.eq('pi_number', idStr);
+      const { data, error } = await deleteQuery.select('id');
+      if (error) throw new Error(`Could not delete PI from Supabase: ${error.message}`);
+      if (data?.length) return true;
+
+      const { data: remainingPI, error: verifyError } = await findPI();
+      if (verifyError) throw new Error(`Could not verify PI deletion in Supabase: ${verifyError.message}`);
+      if (remainingPI) throw new Error('Supabase did not delete the PI; the row still exists.');
+      return true;
     } catch (err) {
       console.error('Exception deleting proforma invoice from Supabase:', err);
-      return false;
+      throw err;
     }
   },
 
@@ -9198,7 +9261,7 @@ export const SupabaseService = {
     }
   },
 
-  /** Keep the cashflow statement's closing balance by account in sync with the legacy summary table. */
+  /** Keep the displayed monthly account balances in sync with the summary table. */
   async syncByAccountTransferToSupabase(rows: any[]): Promise<any[]> {
     if (!supabase) return rows || [];
     const cleanRows = (rows || []).filter(row => String(row?.bank_name || '').trim());
