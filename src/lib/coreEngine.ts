@@ -8243,7 +8243,7 @@ PAGES.sales = {
     const big = ost.filter(x => x.toInvoice > 0).sort((a, b) => b.toInvoice - a.toInvoice).slice(0, 6);
     const bookCard = `<div class="card"><div class="card-h"><div class="grow"><h3>Order book · still to invoice</h3><div class="sub">${money(book)} across ${ost.filter(x => x.toInvoice > 0).length} orders</div></div><a class="btn btn-sm" href="#/orders">All orders</a></div>
       ${big.map(x => `<div class="list-row" data-act="open-order" data-id="${x.o.id}" style="cursor:pointer"><div class="grow"><div class="t">${esc(nameOf('projects', x.o.projectId))}</div><div class="s">${esc(nameOf('parties', x.o.clientId))} · ${esc(x.o.orderNo)}</div><div style="margin-top:6px;max-width:260px">${bar(x.pct, 'in')}</div></div><div style="text-align:right"><div class="num" style="font-weight:600">${money(x.toInvoice)}</div><div class="muted" style="font-size:12px">of ${money(x.o.taxable)}</div></div></div>`).join('') || '<div class="empty">Everything is invoiced.</div>'}</div>`;
-    return `<div class="stack">${kpis}${chart}${table}<div class="grid g-2">${ageCard}${bookCard}</div>
+    return `<div class="stack">${kpis}${table}${chart}<div class="grid g-2">${ageCard}${bookCard}</div>
       <div class="muted" style="font-size:12px">Orders booked = order value on the order date. PIs issued = revenue, counted on the PI date. Collected = operating receipts on the date received. All pre-GST. None of these change cash balances; only recorded receipts do.</div></div>`;
   },
   after() {
