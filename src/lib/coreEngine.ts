@@ -4463,7 +4463,7 @@ function renderByAccountCreditedDebitedHTML() {
           const val = dRow[m.key];
           const hasVal = val !== null && val !== undefined && val !== '' && !isNaN(Number(val));
           const range = getCdDateRange(m.key, S.fy);
-          return `<td class="num cd-cell ${hasVal ? 'hit' : 'zero'}" 
+          return `<td class="num cd-cell ${hasVal ? 'in hit' : 'zero'}"
                 data-act="cd-drill" 
                 data-cd-id="${dRow.id}" 
                 data-cd-col="${m.key}" 
@@ -4473,14 +4473,14 @@ function renderByAccountCreditedDebitedHTML() {
                 data-from="${range.from}" 
                 data-to="${range.to}" 
                 title="${hasVal ? 'Click to view ' + esc(accName) + ' debited transactions in Ledger • Double-click to edit' : 'Double-click to edit'}" 
-                style="${hasVal ? 'cursor:pointer;' : ''}">${hasVal ? money(Number(val)) : ''}</td>`;
+                style="${hasVal ? 'cursor:pointer;' : ''}">${hasVal ? money(-Math.abs(Number(val))) : ''}</td>`;
         }).join('')}
             ${(() => {
             const fyRangeVal = getCdDateRange('fy_to_date', S.fy);
             const fyVal = dRow.fy_to_date;
             const hasFy = fyVal !== null && fyVal !== undefined && fyVal !== '' && !isNaN(Number(fyVal)) && Number(fyVal) !== 0;
-            return `<td class="num tot-c out ${hasFy ? 'hit' : ''}" 
-                ${hasFy ? `data-act="cd-drill" data-account="${esc(accName)}" data-type="outflow" data-from="${fyRangeVal.from}" data-to="${fyRangeVal.to}" title="Click to view full FY ${esc(accName)} debited transactions in Ledger" style="font-weight:700;cursor:pointer;"` : 'style="font-weight:700;"'}>${formatVal(fyVal)}</td>`;
+            return `<td class="num tot-c in ${hasFy ? 'hit' : ''}"
+                ${hasFy ? `data-act="cd-drill" data-account="${esc(accName)}" data-type="outflow" data-from="${fyRangeVal.from}" data-to="${fyRangeVal.to}" title="Click to view full FY ${esc(accName)} debited transactions in Ledger" style="font-weight:700;cursor:pointer;"` : 'style="font-weight:700;"'}>${hasFy ? money(-Math.abs(Number(fyVal))) : ''}</td>`;
           })()}
             <td class="num share"><span class="muted">${formatShare(dRow.shares)}</span></td>
             <td></td>
@@ -4514,13 +4514,13 @@ function renderByAccountCreditedDebitedHTML() {
       const m = CD_MONTHS_CONFIG[i];
       const hasVal = v > 0;
       const range = getCdDateRange(m.key, S.fy);
-      return `<td class="num ${hasVal ? 'in hit' : ''}" 
+      return `<td class="num ${hasVal ? 'in hit' : ''}"
             ${hasVal ? `data-act="cd-drill" data-type="inflow" data-from="${range.from}" data-to="${range.to}" style="cursor:pointer;" title="Click to view all credited transactions in ${m.label}"` : ''}>${hasVal ? money(v) : '–'}</td>`;
     }).join('')}
         ${(() => {
         const range = getCdDateRange('fy_to_date', S.fy);
         const hasVal = fyTotCredited > 0;
-        return `<td class="num tot-c in ${hasVal ? 'hit' : ''}" 
+        return `<td class="num tot-c in ${hasVal ? 'hit' : ''}"
             ${hasVal ? `data-act="cd-drill" data-type="inflow" data-from="${range.from}" data-to="${range.to}" style="font-weight:700;cursor:pointer;" title="Click to view all full FY credited transactions"` : 'style="font-weight:700;"'}>${hasVal ? money(fyTotCredited) : '–'}</td>`;
       })()}
         <td class="num share">100%</td>
@@ -4532,14 +4532,14 @@ function renderByAccountCreditedDebitedHTML() {
         const m = CD_MONTHS_CONFIG[i];
         const hasVal = v > 0;
         const range = getCdDateRange(m.key, S.fy);
-        return `<td class="num ${hasVal ? 'out hit' : ''}" 
-            ${hasVal ? `data-act="cd-drill" data-type="outflow" data-from="${range.from}" data-to="${range.to}" style="cursor:pointer;" title="Click to view all debited transactions in ${m.label}"` : ''}>${hasVal ? money(v) : '–'}</td>`;
+        return `<td class="num ${hasVal ? 'in hit' : ''}"
+            ${hasVal ? `data-act="cd-drill" data-type="outflow" data-from="${range.from}" data-to="${range.to}" style="cursor:pointer;" title="Click to view all debited transactions in ${m.label}"` : ''}>${hasVal ? money(-v) : '–'}</td>`;
       }).join('')}
         ${(() => {
         const range = getCdDateRange('fy_to_date', S.fy);
         const hasVal = fyTotDebited > 0;
-        return `<td class="num tot-c out ${hasVal ? 'hit' : ''}" 
-            ${hasVal ? `data-act="cd-drill" data-type="outflow" data-from="${range.from}" data-to="${range.to}" style="font-weight:700;cursor:pointer;" title="Click to view all full FY debited transactions"` : 'style="font-weight:700;"'}>${hasVal ? money(fyTotDebited) : '–'}</td>`;
+        return `<td class="num tot-c in ${hasVal ? 'hit' : ''}"
+            ${hasVal ? `data-act="cd-drill" data-type="outflow" data-from="${range.from}" data-to="${range.to}" style="font-weight:700;cursor:pointer;" title="Click to view all full FY debited transactions"` : 'style="font-weight:700;"'}>${hasVal ? money(-fyTotDebited) : '–'}</td>`;
       })()}
         <td class="num share">100%</td>
         <td></td>
@@ -5425,7 +5425,7 @@ PAGES.cashflow = {
           data-period-from="${esc(from)}"
           data-period-to="${esc(to)}"
           title="Click to view ${esc(accountNode.label)} activity ${esc(label)}"
-          style="cursor:pointer;"><button type="button" aria-label="${esc(accountNode.label)} balance ${esc(label)}" style="display:block;width:100%;border:0;background:none;color:inherit;padding:0;text-align:right;font:inherit;cursor:pointer;">${money(Math.abs(amount))}</button></td>`;
+          style="cursor:pointer;"><button type="button" aria-label="${esc(accountNode.label)} balance ${esc(label)}" style="display:block;width:100%;border:0;background:none;color:inherit;padding:0;text-align:right;font:inherit;cursor:pointer;">${money(amount)}</button></td>`;
       };
       return periods.map((period: any, index: number) =>
         balanceCell(accountNode.vals[index], period.from, period.to < TODAY ? period.to : TODAY, period.label)
