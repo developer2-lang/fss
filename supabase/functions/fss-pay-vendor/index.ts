@@ -7,7 +7,12 @@ const ATTACHMENT_BUCKETS = new Set([
   'other_expense',
   'tax_saturatory',
   'pay an employee attachment',
-  'pay a vendor attachment'
+  'pay a vendor attachment',
+  'order_pos_storage',
+  'proforma-invoices',
+  'peformance_invoice_email_attachment',
+  'clent_payment_email_attchment',
+  'pay_vendor_email_attachment'
 ]);
 const ATTACHMENT_ROOT = 'fss-form-attachments';
 const ALLOWED_ATTACHMENT_TYPES = new Set([
@@ -100,7 +105,10 @@ Deno.serve(async request => {
   if (operation === 'select' && id && !UUID_RE.test(id)) return json(400, { error: 'The row id must be a valid UUID.' });
 
   const database = createClient(supabaseUrl, serviceRoleKey, {
-    auth: { autoRefreshToken: false, persistSession: false }
+    auth: { autoRefreshToken: false, persistSession: false },
+    db: {
+      schema: 'fss'
+    }
   });
   const scopeOwner = (query: any) => ownerId ? query.eq('created_by', ownerId) : query.is('created_by', null);
 
@@ -120,12 +128,18 @@ Deno.serve(async request => {
       const storage = database.storage.from(bucket);
       const { data: signedUpload, error: signedUploadError } = await storage.createSignedUploadUrl(path);
       if (signedUploadError) throw signedUploadError;
-      const { data: publicUrl } = storage.getPublicUrl(path);
       return json(200, {
         data: {
           path,
           token: signedUpload.token,
-          url: publicUrl.publicUrl
+          url: [
+            'proforma-invoices',
+            'peformance_invoice_email_attachment',
+            'clent_payment_email_attchment',
+            'pay_vendor_email_attachment'
+          ].includes(bucket)
+            ? null
+            : storage.getPublicUrl(path).data.publicUrl
         }
       });
     }

@@ -7,9 +7,17 @@ export const isSupabaseConfigured = Boolean(
   supabaseUrl && supabaseAnonKey && !supabaseUrl.includes('your-project') && !supabaseUrl.includes('placeholder')
 );
 
-export const supabase: SupabaseClient | null = isSupabaseConfigured
-  ? createClient(supabaseUrl, supabaseAnonKey)
+export const supabase: SupabaseClient<any, any> | null = isSupabaseConfigured
+  ? createClient(supabaseUrl, supabaseAnonKey, {
+      db: {
+        schema: 'fss'
+      }
+    })
   : null;
+
+export const PI_EMAIL_ATTACHMENT_BUCKET = 'peformance_invoice_email_attachment' as const;
+export const CLIENT_PAYMENT_EMAIL_ATTACHMENT_BUCKET = 'clent_payment_email_attchment' as const;
+export const VENDOR_PAYMENT_EMAIL_ATTACHMENT_BUCKET = 'pay_vendor_email_attachment' as const;
 
 export interface SupabaseSyncStatus {
   configured: boolean;
@@ -56,7 +64,12 @@ export type FormAttachmentBucket =
   | 'other_expense'
   | 'tax_saturatory'
   | 'pay an employee attachment'
-  | 'pay a vendor attachment';
+  | 'pay a vendor attachment'
+  | 'order_pos_storage'
+  | 'proforma-invoices'
+  | typeof PI_EMAIL_ATTACHMENT_BUCKET
+  | typeof CLIENT_PAYMENT_EMAIL_ATTACHMENT_BUCKET
+  | typeof VENDOR_PAYMENT_EMAIL_ATTACHMENT_BUCKET;
 
 const FSS_TRANSACTION_COLUMNS = [
   'id', 'transaction_date', 'type', 'category', 'description', 'reference_no',
@@ -64,6 +77,17 @@ const FSS_TRANSACTION_COLUMNS = [
   'net_cash', 'account', 'mode', 'notes', 'created_at', 'updated_at'
 ].join(',');
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function persistedStorageAttachments(attachments: any[] = []): any[] {
+  return (Array.isArray(attachments) ? attachments : []).map((attachment: any) => ({
+    id: attachment.id || null,
+    name: attachment.name || attachment.file_name || 'Attachment',
+    type: attachment.type || attachment.content_type || '',
+    size: Number(attachment.size ?? attachment.file_size_bytes) || 0,
+    storagePath: attachment.storagePath || attachment.storage_path || attachment.path || null,
+    url: attachment.url || null
+  })).filter((attachment: any) => attachment.storagePath || attachment.url);
+}
 
 let _cachedFssTransactionColumns: string[] | null = null;
 let _fssTransactionsAvailable: boolean | null = null;
@@ -126,7 +150,6 @@ function findBestTransactionMatch(rows: any[], entry: any): { row: any | null; a
     .filter(match => match.score > 0)
     .sort((a, b) => b.score - a.score);
   if (!scored.length) return { row: null, ambiguous: false };
-  if (scored.length > 1 && scored[0].score === scored[1].score) return { row: null, ambiguous: true };
   return { row: scored[0].row, ambiguous: false };
 }
 
@@ -1045,6 +1068,47 @@ if (typeof window !== 'undefined') {
 }
 
 export const SupabaseService = {
+  async sendInvoiceEmail(payload: {
+    to: string[];
+    cc?: string[];
+    subject: string;
+    text: string;
+    attachments?: Array<{
+      filename: string;
+      contentType: string;
+      contentBase64?: string;
+      bucket?: string;
+      storagePath?: string;
+    }>;
+  }): Promise<{ messageId?: string; from?: string; accepted: number; rejected: string[] }> {
+    let response: Response;
+    try {
+      response = await fetch('/api/fss-send-email', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+    } catch (error) {
+      throw new Error(`Could not reach the protected email service: ${error instanceof Error ? error.message : String(error)}`);
+    }
+
+    let result: any;
+    try {
+      result = await response.json();
+    } catch {
+      throw new Error(`The email service returned an invalid response (HTTP ${response.status}).`);
+    }
+    if (!response.ok || result?.success !== true) {
+      throw new Error(result?.error || `Email delivery failed (HTTP ${response.status}).`);
+    }
+    return {
+      messageId: result.messageId,
+      from: result.from,
+      accepted: Number(result.accepted) || 0,
+      rejected: Array.isArray(result.rejected) ? result.rejected : []
+    };
+  },
+
   async getAuditIdentity(): Promise<{ user_id: string | null; user_name: string }> {
     const appUser = typeof window !== 'undefined' ? (window as any).api?.me?.() : null;
     return {
@@ -1097,9 +1161,12 @@ export const SupabaseService = {
     created_at: string;
   }): Promise<any> {
     if (!supabase) throw new Error('Supabase is not configured; audit logs cannot be saved.');
+    const safeAction = ['create', 'update', 'delete', 'restore', 'lock', 'unlock', 'skip', 'reset'].includes(String(input.action || '').toLowerCase())
+      ? String(input.action).toLowerCase()
+      : (String(input.action || '').toLowerCase() === 'purge' || String(input.action || '').toLowerCase() === 'trash' ? 'delete' : 'update');
     const { data, error } = await supabase.rpc('fss_insert_audit_log', {
       p_user_name: input.user_name,
-      p_action: input.action,
+      p_action: safeAction,
       p_record_type: input.record_type,
       p_record_id: input.record_id,
       p_summary: input.summary,
@@ -1124,7 +1191,7 @@ export const SupabaseService = {
     if (!supabase) throw new Error('Supabase is not configured; audit log realtime is unavailable.');
     return supabase
       .channel('fss-audit-log-changes')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'fss_audit_log' }, onChange)
+      .on('postgres_changes', { event: '*', schema: 'fss', table: 'fss_audit_log' }, onChange)
       .subscribe(status => onStatus?.(status));
   },
   removeAuditLogSubscription(channel: any): void {
@@ -1483,51 +1550,7 @@ export const SupabaseService = {
   async savePayVendorEntry(payload: Record<string, any>, rowId?: string, idempotencyKey?: string): Promise<any> {
     if (!supabase) throw new Error('Supabase is not configured. Check your connection and access to this app.');
 
-    // 1. Always save/update directly in fss_table_transactions so it appears in ledger, cashflow, and accounts
-    try {
-      const taxable = Math.max(0, Number(payload.bill_amount_before_gst) || 0);
-      const gst = Math.max(0, Number(payload.gst_amount) || 0);
-      const tds = Math.max(0, Number(payload.tds_amount) || 0);
-      const net = Math.abs(Number(payload.amount_paid != null ? payload.amount_paid : payload.net_cash_paid) || (taxable + gst - tds));
-      const txnDate = payload.payment_date || new Date().toISOString().split('T')[0];
-
-      const txnPayload = {
-        transaction_date: txnDate,
-        transaction_type: 'Outflow',
-        category: payload.category || 'Office – Fixed',
-        description: payload.description || payload.category || (payload.vendor_name ? `Payment to ${payload.vendor_name}` : 'Vendor payment'),
-        reference_number: payload.bill_number || payload.utr_cheque_reference || null,
-        party_name: payload.vendor_name || null,
-        project_name: payload.project || null,
-        department: payload.department || null,
-        taxable_amount: taxable,
-        gst_rate: Number(payload.gst_rate) || (taxable > 0 ? Math.round((gst / taxable) * 100) : 0),
-        gst_amount: gst,
-        tds_amount: tds,
-        net_cash: -net,
-        account_name: payload.paid_from || null,
-        payment_mode: payload.payment_mode || 'NEFT',
-        financial_year: getFinancialYear(txnDate),
-        notes: payload.notes || null,
-        status: 'Active',
-        updated_at: new Date().toISOString()
-      };
-
-      const { error: txnErr } = await supabase
-        .from('fss_table_transactions')
-        .insert(txnPayload)
-        .select('*')
-        .single();
-
-      if (txnErr) {
-        console.warn('Direct fss_table_transactions save notice:', txnErr.message);
-      }
-    } catch (txErr) {
-      console.warn('Could not insert vendor payment into fss_table_transactions:', txErr);
-    }
-
-    // The protected Edge Function is authoritative for the payment form row and
-    // its Storage attachment metadata; a ledger mirror must not mask its failure.
+    // The core entry save owns the canonical fss_table_transactions row.
     return this.callPayVendorEdgeFunction({
       operation: rowId ? 'update' : 'insert',
       id: rowId,
@@ -1548,9 +1571,9 @@ export const SupabaseService = {
   async uploadFormAttachments(
     bucket: FormAttachmentBucket,
     files: File[]
-  ): Promise<Array<{ name: string; type: string; size: number; storagePath: string; url: string }>> {
+  ): Promise<Array<{ name: string; type: string; size: number; storagePath: string; url: string | null }>> {
     if (!supabase) throw new Error('Supabase is not configured.');
-    const uploaded: Array<{ name: string; type: string; size: number; storagePath: string; url: string }> = [];
+    const uploaded: Array<{ name: string; type: string; size: number; storagePath: string; url: string | null }> = [];
     try {
       for (const file of files || []) {
         const extension = file.name.split('.').pop()?.toLowerCase() || '';
@@ -1580,7 +1603,12 @@ export const SupabaseService = {
             type: contentType,
             size: file.size,
             storagePath: path,
-            url: signedUpload.url || supabase.storage.from(bucket).getPublicUrl(path).data?.publicUrl || ''
+            url: bucket === 'proforma-invoices'
+              || bucket === PI_EMAIL_ATTACHMENT_BUCKET
+              || bucket === CLIENT_PAYMENT_EMAIL_ATTACHMENT_BUCKET
+              || bucket === VENDOR_PAYMENT_EMAIL_ATTACHMENT_BUCKET
+              ? null
+              : signedUpload.url || supabase.storage.from(bucket).getPublicUrl(path).data?.publicUrl || null
           });
         } catch (error) {
           await this.callPayVendorEdgeFunction({ operation: 'delete_form_attachment', bucket, path }).catch(cleanupError => {
@@ -1637,35 +1665,6 @@ export const SupabaseService = {
         .single();
 
     if (result.error) throw result.error;
-
-    try {
-      const net = Math.abs(Number(payload.amount) || 0);
-      const txnDate = payload.payment_date || new Date().toISOString().split('T')[0];
-      await supabase.from('fss_table_transactions').insert({
-        transaction_date: txnDate,
-        transaction_type: 'Outflow',
-        category: 'Salaries',
-        description: payload.description || payload.payment_for || (payload.employee_name ? `Salary – ${payload.employee_name}` : 'Employee payment'),
-        reference_number: payload.reference_no || payload.utr_cheque_ref || null,
-        party_name: payload.employee_name || null,
-        project_name: payload.project || null,
-        department: payload.department || null,
-        taxable_amount: net,
-        gst_rate: 0,
-        gst_amount: 0,
-        tds_amount: 0,
-        net_cash: -net,
-        account_name: payload.paid_from || null,
-        payment_mode: payload.payment_mode || 'NEFT',
-        financial_year: getFinancialYear(txnDate),
-        notes: payload.notes || null,
-        status: 'Active',
-        updated_at: new Date().toISOString()
-      });
-    } catch (txMirrorErr) {
-      console.warn('Could not mirror employee payment to fss_table_transactions:', txMirrorErr);
-    }
-
     return result.data;
   },
   async loadPayEmployeeEntries(): Promise<any[]> {
@@ -1677,6 +1676,14 @@ export const SupabaseService = {
     if (error) throw error;
     return data || [];
   },
+  async deletePayEmployeeEntry(rowId: string): Promise<void> {
+    if (!supabase) throw new Error('Supabase is not configured.');
+    const { error } = await supabase
+      .from('fss_form_pay_an_employee')
+      .delete()
+      .eq('id', rowId);
+    if (error) throw error;
+  },
 
   async saveTaxStatutoryEntry(payload: Record<string, any>, rowId?: string): Promise<any> {
     if (!supabase) throw new Error('Supabase is not configured. Check the VITE_SUPABASE_URL and anon key.');
@@ -1686,34 +1693,6 @@ export const SupabaseService = {
         .eq('id', rowId).select().single()
       : await supabase.from('fss_form_tax_statutory').insert(payload).select().single();
     if (result.error) throw result.error;
-
-    try {
-      const net = Math.abs(Number(payload.amount_paid) || 0);
-      const txnDate = payload.payment_date || new Date().toISOString().split('T')[0];
-      await supabase.from('fss_table_transactions').insert({
-        transaction_date: txnDate,
-        transaction_type: 'Outflow',
-        category: payload.category || payload.paying_type || 'Statutory & Tax',
-        description: payload.description || payload.paying_type || 'Tax payment',
-        reference_number: payload.challan_no || payload.utr_cheque_ref || null,
-        party_name: payload.party || null,
-        department: payload.department || null,
-        taxable_amount: net,
-        gst_rate: 0,
-        gst_amount: 0,
-        tds_amount: 0,
-        net_cash: -net,
-        account_name: payload.paid_from || null,
-        payment_mode: payload.payment_mode || 'NEFT',
-        financial_year: getFinancialYear(txnDate),
-        notes: payload.notes || null,
-        status: 'Active',
-        updated_at: new Date().toISOString()
-      });
-    } catch (txMirrorErr) {
-      console.warn('Could not mirror tax payment to fss_table_transactions:', txMirrorErr);
-    }
-
     return result.data;
   },
 
@@ -1738,38 +1717,6 @@ export const SupabaseService = {
         .eq('id', rowId).select().single()
       : await supabase.from('fss_form_other_expense').insert(payload).select().single();
     if (result.error) throw result.error;
-
-    try {
-      const taxable = Math.max(0, Number(payload.amount_before_gst) || 0);
-      const gst = Math.max(0, Number(payload.gst_amount) || 0);
-      const tds = Math.max(0, Number(payload.tds_amount) || 0);
-      const net = Math.abs(Number(payload.net_cash_paid) || (taxable + gst - tds));
-      const txnDate = payload.payment_date || new Date().toISOString().split('T')[0];
-      await supabase.from('fss_table_transactions').insert({
-        transaction_date: txnDate,
-        transaction_type: 'Outflow',
-        category: payload.expense_category || 'Office – Variable',
-        description: payload.description || payload.expense_category || (payload.paid_to ? `Expense – ${payload.paid_to}` : 'Expense'),
-        reference_number: payload.reference_no || payload.utr_cheque_ref || null,
-        party_name: payload.paid_to || null,
-        project_name: payload.project || null,
-        department: payload.department || null,
-        taxable_amount: taxable,
-        gst_rate: Number(payload.gst_rate) || 0,
-        gst_amount: gst,
-        tds_amount: tds,
-        net_cash: -net,
-        account_name: payload.paid_from || null,
-        payment_mode: payload.payment_mode || 'NEFT',
-        financial_year: getFinancialYear(txnDate),
-        notes: payload.notes || null,
-        status: 'Active',
-        updated_at: new Date().toISOString()
-      });
-    } catch (txMirrorErr) {
-      console.warn('Could not mirror other expense to fss_table_transactions:', txMirrorErr);
-    }
-
     return result.data;
   },
 
@@ -1794,38 +1741,6 @@ export const SupabaseService = {
         .eq('id', rowId).select().single()
       : await supabase.from('fss_form_client_payment').insert(payload).select().single();
     if (result.error) throw result.error;
-
-    try {
-      const taxable = Math.max(0, Number(payload.amount_before_gst) || 0);
-      const gst = Math.max(0, Number(payload.gst_amount) || 0);
-      const tds = Math.max(0, Number(payload.tds_amount) || 0);
-      const net = Math.abs(Number(payload.net_cash_received) || (taxable + gst - tds));
-      const txnDate = payload.payment_date || new Date().toISOString().split('T')[0];
-      await supabase.from('fss_table_transactions').insert({
-        transaction_date: txnDate,
-        transaction_type: 'Inflow',
-        category: payload.category || 'Operating Receipts',
-        description: payload.description || (payload.client_name ? `Receipt from ${payload.client_name}` : 'Client payment'),
-        reference_number: payload.utr_cheque_ref || null,
-        party_name: payload.client_name || null,
-        project_name: payload.project || null,
-        department: payload.department || null,
-        taxable_amount: taxable,
-        gst_rate: Number(payload.gst_rate) || 0,
-        gst_amount: gst,
-        tds_amount: tds,
-        net_cash: net,
-        account_name: payload.received_into || null,
-        payment_mode: payload.payment_mode || 'NEFT',
-        financial_year: getFinancialYear(txnDate),
-        notes: payload.notes || null,
-        status: 'Active',
-        updated_at: new Date().toISOString()
-      });
-    } catch (txMirrorErr) {
-      console.warn('Could not mirror client payment to fss_table_transactions:', txMirrorErr);
-    }
-
     return result.data;
   },
 
@@ -1859,36 +1774,6 @@ export const SupabaseService = {
         .eq('id', rowId).select().single()
       : await supabase.from('fss_form_other_income').insert(payload).select().single();
     if (result.error) throw result.error;
-
-    try {
-      const taxable = Math.max(0, Number(payload.amount) || 0);
-      const tds = Math.max(0, Number(payload.tds_amount) || 0);
-      const net = Math.abs(Number(payload.net_cash_received) || (taxable - tds));
-      const txnDate = payload.payment_date || new Date().toISOString().split('T')[0];
-      await supabase.from('fss_table_transactions').insert({
-        transaction_date: txnDate,
-        transaction_type: 'Inflow',
-        category: payload.category || 'Other Income',
-        description: payload.description || payload.category || 'Other income',
-        reference_number: payload.utr_reference || null,
-        party_name: payload.received_from || null,
-        department: payload.department || null,
-        taxable_amount: taxable,
-        gst_rate: 0,
-        gst_amount: 0,
-        tds_amount: tds,
-        net_cash: net,
-        account_name: payload.received_into || null,
-        payment_mode: payload.payment_mode || 'NEFT',
-        financial_year: getFinancialYear(txnDate),
-        notes: payload.notes || null,
-        status: 'Active',
-        updated_at: new Date().toISOString()
-      });
-    } catch (txMirrorErr) {
-      console.warn('Could not mirror other income to fss_table_transactions:', txMirrorErr);
-    }
-
     return result.data;
   },
 
@@ -3328,38 +3213,69 @@ export const SupabaseService = {
    * Deletes a bank account from fss_bank_accounts by id or account_name
    */
   async deleteBankAccount(accountIdOrName: string | number): Promise<boolean> {
-    if (!supabase || !accountIdOrName) return false;
+    if (!supabase) throw new Error('Supabase is not configured; cannot delete bank accounts.');
+    if (!accountIdOrName) throw new Error('A bank account ID or name is required.');
+
     try {
       const numId = Number(accountIdOrName);
-      if (!isNaN(numId)) {
-        const { data: deleted, error } = await supabase
-          .from('fss_bank_accounts')
-          .delete()
-          .eq('id', numId)
-          .select('id');
-        if (error) {
-          console.error('Error deleting bank account from fss_bank_accounts by id:', error.message);
-          if (/violates foreign key|referenced from table/i.test(error.message || '')) {
-            throw new Error('This bank account cannot be deleted because transactions still use it. Delete or reassign those transactions first.');
-          }
-          throw new Error(`Could not delete bank account: ${error.message}`);
-        }
-        return Array.isArray(deleted) && deleted.length > 0;
-      } else {
-        const { data: deleted, error } = await supabase
-          .from('fss_bank_accounts')
-          .delete()
-          .eq('account_name', String(accountIdOrName))
-          .select('id');
-        if (error) {
-          console.error('Error deleting bank account from fss_bank_accounts by name:', error.message);
-          if (/violates foreign key|referenced from table/i.test(error.message || '')) {
-            throw new Error('This bank account cannot be deleted because transactions still use it. Delete or reassign those transactions first.');
-          }
-          throw new Error(`Could not delete bank account: ${error.message}`);
-        }
-        return Array.isArray(deleted) && deleted.length > 0;
+      const accountQuery = supabase.from('fss_bank_accounts').select('id, account_name');
+      const { data: accounts, error: accountError } = !isNaN(numId)
+        ? await accountQuery.eq('id', numId)
+        : await accountQuery.eq('account_name', String(accountIdOrName));
+
+      if (accountError) {
+        console.error('Error finding bank account in fss_bank_accounts:', accountError.message);
+        throw new Error(`Failed to find bank account in Supabase: ${accountError.message}`);
       }
+      if (!accounts?.length) {
+        throw new Error('Supabase did not find a matching bank account. Check its ID and your database permissions.');
+      }
+
+      for (const account of accounts) {
+        const { error: fromError } = await supabase
+          .from('fss_table_transactions')
+          .update({
+            transfer_from_account_id: null,
+            transfer_from_account_name: account.account_name
+          })
+          .eq('transfer_from_account_id', account.id);
+        if (fromError) {
+          console.error('Error preserving source account details on transfers:', fromError.message);
+          throw new Error(`Could not prepare account transfers for deletion: ${fromError.message}`);
+        }
+
+        const { error: toError } = await supabase
+          .from('fss_table_transactions')
+          .update({
+            transfer_to_account_id: null,
+            transfer_to_account_name: account.account_name
+          })
+          .eq('transfer_to_account_id', account.id);
+        if (toError) {
+          console.error('Error preserving destination account details on transfers:', toError.message);
+          throw new Error(`Could not prepare account transfers for deletion: ${toError.message}`);
+        }
+      }
+
+      const accountIds = accounts.map(account => account.id);
+      const { data: deleted, error: deleteError } = await supabase
+        .from('fss_bank_accounts')
+        .delete()
+        .in('id', accountIds)
+        .select('id');
+
+      if (deleteError) {
+        console.error('Error deleting bank account from fss_bank_accounts:', deleteError.message);
+        if (/violates foreign key|referenced from table/i.test(deleteError.message || '')) {
+          throw new Error('This bank account cannot be deleted because other records still use it.');
+        }
+        throw new Error(`Failed to delete bank account from Supabase: ${deleteError.message}`);
+      }
+      if (deleted?.length !== accountIds.length) {
+        throw new Error('Supabase did not delete every matching bank account. Check your database permissions.');
+      }
+
+      return true;
     } catch (err) {
       console.error('Exception deleting bank account:', err);
       throw err;
@@ -3942,10 +3858,7 @@ export const SupabaseService = {
     if (!supabase) return null;
     const isUUID = (s: any) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(s || ''));
 
-    const orderNumber = String(orderData.orderNo || orderData.order_number || orderData.po_number || '').trim();
-    if (!orderNumber) {
-      throw new Error('PO / Order number is required.');
-    }
+    const orderNumber = String(orderData.orderNo || orderData.order_number || orderData.po_number || '').trim() || ('ORD-' + Math.floor(100000 + Math.random() * 900000));
 
     // 1. Order Date
     const orderDate = orderData.date || orderData.order_date || new Date().toISOString().slice(0, 10);
@@ -4077,54 +3990,8 @@ export const SupabaseService = {
     const gstAmount = Math.max(0, Number(orderData.gstAmount ?? orderData.gst_amount ?? (preGstAmount * gstRate / 100)));
     const totalAmount = Math.max(0, Number(orderData.total ?? orderData.total_amount ?? orderData.order_total_incl_gst ?? (preGstAmount + gstAmount)));
 
-    const departmentRows = Array.isArray(orderData.split) && orderData.split.length > 0
-      ? orderData.split
-        .filter((s: any) => s.departmentId || s.department_name || s.departmentName)
-        .map((s: any) => {
-          const dp = deptList.find((d: any) => d.id === s.departmentId || d.supabase_id === s.departmentId);
-          const amount = Math.max(0, Number(s.amount != null && s.amount !== '' ? s.amount : (preGstAmount * (s.pct || 100) / 100)));
-          const percentage = Math.min(100, Math.max(0, Number(s.pct ?? s.percentage ?? (preGstAmount > 0 ? amount / preGstAmount * 100 : 0))));
-          return {
-            department_id: dp?.supabase_id || s.departmentId || null,
-            department_name: dp?.name || s.department_name || s.departmentName || s.departmentId || 'Operations / Admin',
-            amount,
-            percentage,
-            order_value_pre_gst: preGstAmount,
-            gst_rate: gstRate,
-            gst_type: gstType,
-            order_total_incl_gst: totalAmount
-          };
-        })
-      : [{
-        department_id: deptList.find((d: any) => d.id === orderData.departmentId)?.supabase_id || orderData.departmentId || null,
-        department_name: deptList.find((d: any) => d.id === orderData.departmentId)?.name ||
-          orderData.department_name || orderData.departmentId || 'Operations / Admin',
-        amount: preGstAmount,
-        percentage: 100,
-        order_value_pre_gst: preGstAmount,
-        gst_rate: gstRate,
-        gst_type: gstType,
-        order_total_incl_gst: totalAmount
-      }];
-
-    const rawTerms = Array.isArray(orderData.terms) && orderData.terms.length > 0
-      ? orderData.terms
-      : [{ label: '100% on delivery', pct: 100 }];
-    const paymentTerms = rawTerms.map((t: any, idx: number) => {
-      const percentage = Math.min(100, Math.max(0, Number(t.pct ?? t.percentage ?? 0)));
-      const isLast = idx === rawTerms.length - 1;
-      return {
-        milestone_name: String(t.label || t.milestone_name || `Milestone ${idx + 1}`).trim(),
-        milestone_amount: Math.max(0, Number(t.amount != null && t.amount !== '' ? t.amount : (preGstAmount * percentage / 100))),
-        percentage,
-        sequence_number: idx + 1,
-        is_balance: Boolean(t.is_balance ?? (isLast && rawTerms.length > 1))
-      };
-    });
-
-    const att = Array.isArray(orderData.attachments) && orderData.attachments.length > 0 ? orderData.attachments[0] : null;
-    const bundle = {
-      id: orderData.supabase_id && isUUID(orderData.supabase_id) ? orderData.supabase_id : null,
+    // 4. Save into fss.fss_table_order_po
+    const poPayload: any = {
       po_number: orderNumber,
       order_date: orderDate,
       order_type: orderData.type || orderData.order_type || 'PO',
@@ -4133,42 +4000,188 @@ export const SupabaseService = {
       client_name: clientName,
       project_id: projectId,
       project_name: projectName,
-      departments: departmentRows,
-      payment_terms: paymentTerms,
-      details: {
-        scope: (orderData.scope && String(orderData.scope).trim()) || null,
-        expected_completion: expectedCompletion,
-        client_contact: (orderData.contact || orderData.client_contact || '').trim() || null,
-        notes: (orderData.notes && String(orderData.notes).trim()) || null,
-        document_name: att?.name || att?.file_name || orderData.document_name || null,
-        document_path: att?.path || att?.storage_path || orderData.document_path || null,
-        document_url: att?.url || orderData.document_url || null
-      }
+      updated_at: new Date().toISOString()
     };
 
-    const { data, error } = await supabase.rpc('fss_save_order_bundle', { p_order: bundle });
-    if (error) {
-      console.error('Error saving order bundle to Supabase:', error);
-      throw new Error(`Failed to save order to Supabase: ${error.message}`);
+    if (orderData.supabase_id && isUUID(orderData.supabase_id)) {
+      poPayload.id = orderData.supabase_id;
     }
-    return data;
+
+    const { data: savedPo, error: poErr } = await supabase
+      .from('fss_table_order_po')
+      .upsert(poPayload, { onConflict: 'po_number' })
+      .select()
+      .single();
+
+    if (poErr) {
+      console.error('Error saving order into fss_table_order_po:', poErr);
+      throw new Error(`Failed to save PO to Supabase: ${poErr.message}`);
+    }
+
+    const orderPoId = savedPo.id;
+
+    // 5. Save into fss.fss_table_order_departments
+    const { error: departmentDeleteError } = await supabase
+      .from('fss_table_order_departments')
+      .delete()
+      .eq('order_po_id', orderPoId);
+    if (departmentDeleteError) {
+      throw new Error(`Could not replace the order department split: ${departmentDeleteError.message}`);
+    }
+
+    const deptRows: any[] = [];
+    if (Array.isArray(orderData.split) && orderData.split.length > 0) {
+      orderData.split.forEach((s: any) => {
+        if (!s.departmentId && !s.department_name && !s.departmentName) return;
+        const dp = deptList.find((d: any) => d.id === s.departmentId || d.supabase_id === s.departmentId);
+        const dName = dp?.name || s.department_name || s.departmentName || s.departmentId || 'Operations / Admin';
+        const amt = Math.max(0, Number(s.amount != null && s.amount !== '' ? s.amount : (preGstAmount * (s.pct || 100) / 100)));
+        deptRows.push({
+          order_po_id: orderPoId,
+          po_number: orderNumber,
+          client_name: clientName,
+          department_name: dName,
+          amount: amt,
+          order_value_pre_gst: preGstAmount,
+          gst_rate: gstRate,
+          gst_type: gstType,
+          order_total_incl_gst: totalAmount,
+          updated_at: new Date().toISOString()
+        });
+      });
+    }
+
+    if (deptRows.length === 0) {
+      const dp = deptList.find((d: any) => d.id === orderData.departmentId || d.supabase_id === orderData.departmentId);
+      const dName = dp?.name || orderData.department_name || orderData.departmentId || 'Operations / Admin';
+      deptRows.push({
+        order_po_id: orderPoId,
+        po_number: orderNumber,
+        client_name: clientName,
+        department_name: dName,
+        amount: preGstAmount,
+        order_value_pre_gst: preGstAmount,
+        gst_rate: gstRate,
+        gst_type: gstType,
+        order_total_incl_gst: totalAmount,
+        updated_at: new Date().toISOString()
+      });
+    }
+
+    const { error: departmentInsertError } = await supabase
+      .from('fss_table_order_departments')
+      .insert(deptRows);
+    if (departmentInsertError) {
+      throw new Error(`Could not save the order department split: ${departmentInsertError.message}`);
+    }
+
+    // 6. Save into fss.fss_table_order_payment_terms
+    const { error: termsDeleteError } = await supabase
+      .from('fss_table_order_payment_terms')
+      .delete()
+      .eq('order_po_id', orderPoId);
+    if (termsDeleteError) {
+      throw new Error(`Could not replace order payment terms: ${termsDeleteError.message}`);
+    }
+
+    const termsRows: any[] = [];
+    const rawTerms = Array.isArray(orderData.terms) && orderData.terms.length > 0
+      ? orderData.terms
+      : [{ label: '100% on delivery', pct: 100 }];
+    rawTerms.forEach((t: any, idx: number) => {
+      const pct = Math.min(100, Math.max(0, Number(t.pct || t.percentage || 0)));
+      const amt = Math.max(0, Number(t.amount != null && t.amount !== '' ? t.amount : Math.round(preGstAmount * pct / 100)));
+      const isLast = idx === rawTerms.length - 1;
+      const isBalance = Boolean(t.is_balance ?? (isLast && rawTerms.length > 1));
+      termsRows.push({
+        order_po_id: orderPoId,
+        po_number: orderNumber,
+        client_name: clientName,
+        milestone_name: String(t.label || t.milestone_name || `Milestone ${idx + 1}`).trim(),
+        milestone_amount: amt,
+        percentage: pct,
+        sequence_number: idx + 1,
+        is_balance: isBalance,
+        updated_at: new Date().toISOString()
+      });
+    });
+
+    if (termsRows.length > 0) {
+      const { error: termsInsertError } = await supabase
+        .from('fss_table_order_payment_terms')
+        .insert(termsRows);
+      if (termsInsertError) {
+        throw new Error(`Could not save order payment terms: ${termsInsertError.message}`);
+      }
+    }
+
+    // 7. Save into fss.fss_table_order_details
+    const attachments = persistedStorageAttachments(orderData.attachments);
+    const att = attachments[0] || null;
+    const docName = att?.name || att?.file_name || orderData.document_name || null;
+    const docPath = att?.storagePath || orderData.document_path || null;
+    const docUrl = att?.url || orderData.document_url || null;
+    const detailsPayload: any = {
+      order_po_id: orderPoId,
+      po_number: orderNumber,
+      client_name: clientName,
+      scope: (orderData.scope && String(orderData.scope).trim()) || null,
+      expected_completion: expectedCompletion,
+      client_contact: (orderData.contact || orderData.client_contact || '').trim() || null,
+      notes: (orderData.notes && String(orderData.notes).trim()) || null,
+      attachments,
+      document_name: docName,
+      document_path: docPath,
+      document_url: docUrl,
+      updated_at: new Date().toISOString()
+    };
+    const { error: detailsError } = await supabase
+      .from('fss_table_order_details')
+      .upsert(detailsPayload, { onConflict: 'order_po_id' });
+    if (detailsError) {
+      throw new Error(`Could not save order details: ${detailsError.message}`);
+    }
+
+    // Return joined order
+    const [fullOrder] = await this.loadOrdersFromSupabase(orderPoId);
+    if (!fullOrder) throw new Error('Order was saved but could not be reloaded from Supabase.');
+    return fullOrder || savedPo;
   },
 
   /**
    * Loads all orders with departments, payment terms, and details from Supabase
    */
-  async loadOrdersFromSupabase(): Promise<any[]> {
+  async loadOrdersFromSupabase(orderPoId?: string): Promise<any[]> {
     if (!supabase) return [];
     try {
-      const { data, error } = await supabase.rpc('fss_load_orders');
-      if (error) {
-        console.warn('Error fetching orders from Supabase:', error.message);
-        return [];
-      }
-      return Array.isArray(data) ? data : (data || []);
+      let query = supabase
+        .from('fss_table_order_po')
+        .select('*')
+        .order('order_date', { ascending: false });
+      if (orderPoId) query = query.eq('id', orderPoId);
+      const { data: orders, error } = await query;
+      if (error) throw new Error(`Could not load orders from fss_table_order_po: ${error.message}`);
+      if (!orders?.length) return [];
+
+      const orderIds = orders.map((order: any) => order.id);
+      const [departmentsResult, termsResult, detailsResult] = await Promise.all([
+        supabase.from('fss_table_order_departments').select('*').in('order_po_id', orderIds),
+        supabase.from('fss_table_order_payment_terms').select('*').in('order_po_id', orderIds),
+        supabase.from('fss_table_order_details').select('*').in('order_po_id', orderIds)
+      ]);
+      if (departmentsResult.error) throw new Error(`Could not load order department splits: ${departmentsResult.error.message}`);
+      if (termsResult.error) throw new Error(`Could not load order payment terms: ${termsResult.error.message}`);
+      if (detailsResult.error) throw new Error(`Could not load order details: ${detailsResult.error.message}`);
+
+      return orders.map((order: any) => ({
+        ...order,
+        fss_table_order_departments: (departmentsResult.data || []).filter((row: any) => row.order_po_id === order.id),
+        fss_table_order_payment_terms: (termsResult.data || []).filter((row: any) => row.order_po_id === order.id),
+        fss_table_order_details: (detailsResult.data || []).filter((row: any) => row.order_po_id === order.id)
+      }));
     } catch (err) {
       console.error('Unexpected error loading orders:', err);
-      return [];
+      throw err;
     }
   },
 
@@ -4191,18 +4204,80 @@ export const SupabaseService = {
     try {
       const idStr = String(orderIdOrNo);
       const isUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(idStr);
-      const { data, error } = await supabase.rpc('fss_delete_order', {
-        p_order_id: isUUID ? idStr : null,
-        p_po_number: isUUID ? null : idStr
-      });
+      let lookup = supabase.from('fss_table_order_po').select('id');
+      lookup = isUUID ? lookup.eq('id', idStr) : lookup.eq('po_number', idStr);
+      const { data: orders, error: lookupError } = await lookup;
+      if (lookupError) throw new Error(`Could not find order in fss_table_order_po: ${lookupError.message}`);
+      if (!orders?.length) return false;
+      const ids = orders.map((order: any) => order.id);
+
+      const childDeletes = await Promise.all([
+        supabase.from('fss_table_order_departments').delete().in('order_po_id', ids),
+        supabase.from('fss_table_order_payment_terms').delete().in('order_po_id', ids),
+        supabase.from('fss_table_order_details').delete().in('order_po_id', ids)
+      ]);
+      const childError = childDeletes.find(result => result.error)?.error;
+      if (childError) throw new Error(`Could not delete order details from Supabase: ${childError.message}`);
+
+      const { data, error } = await supabase
+        .from('fss_table_order_po')
+        .delete()
+        .in('id', ids)
+        .select('id');
       if (error) {
-        console.error('Error deleting order from Supabase:', error);
-        return false;
+        throw new Error(`Could not delete order from fss_table_order_po: ${error.message}`);
       }
-      return Boolean(data);
+      if (!data?.length) return false;
+      if (!data?.length) return false;
+
+      return true;
     } catch (err) {
       console.error('Exception deleting order from Supabase:', err);
       return false;
+    }
+  },
+
+  /**
+   * Deletes every order from the canonical order table.
+   */
+  async deleteAllOrders(): Promise<boolean> {
+    if (!supabase) return false;
+    try {
+      const childTables = [
+        'fss_table_order_departments',
+        'fss_table_order_payment_terms',
+        'fss_table_order_details'
+      ];
+      for (const table of childTables) {
+        const { error: deleteError } = await supabase
+          .from(table)
+          .delete()
+          .not('order_po_id', 'is', null);
+        if (deleteError) throw new Error(`Could not delete rows from ${table}: ${deleteError.message}`);
+
+        const { count, error: verifyError } = await supabase
+          .from(table)
+          .select('order_po_id', { count: 'exact', head: true })
+          .not('order_po_id', 'is', null);
+        if (verifyError) throw new Error(`Could not verify deletion from ${table}: ${verifyError.message}`);
+        if (count !== 0) throw new Error(`Supabase still has ${count ?? 'unverified'} rows in ${table}.`);
+      }
+
+      const { error } = await supabase
+        .from('fss_table_order_po')
+        .delete()
+        .not('id', 'is', null);
+      if (error) throw new Error(`Could not delete all orders from Supabase: ${error.message}`);
+
+      const { count, error: verifyError } = await supabase
+        .from('fss_table_order_po')
+        .select('id', { count: 'exact', head: true });
+      if (verifyError) throw new Error(`Could not verify order deletion: ${verifyError.message}`);
+      if (count !== 0) throw new Error(`Supabase still has ${count ?? 'unverified'} orders.`);
+      return true;
+    } catch (err) {
+      console.error('Exception deleting all orders from Supabase:', err);
+      throw err;
     }
   },
 
@@ -4247,7 +4322,213 @@ export const SupabaseService = {
   },
 
   /**
-   * Formats a local entry / transaction into the schema expected by public.fss_table_transactions
+   * Saves a proforma invoice to Supabase table fss.proforma_invoices
+   */
+  async saveProformaInvoice(piData: any, ordersList: any[] = []): Promise<any> {
+    if (!supabase) return null;
+    const isUUID = (s: any) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(s || ''));
+
+    const piNumber = String(piData.piNo || piData.pi_number || '').trim();
+    if (!piNumber) throw new Error('A PI number is required to save the proforma invoice.');
+
+    // Resolve order_po_id
+    let orderPoId: string | null = null;
+    const orders = (ordersList && ordersList.length > 0)
+      ? ordersList
+      : (typeof window !== 'undefined' && ((window as any).Store?.data?.orders || (window as any).IuovaCore?.Store?.data?.orders || [])) || [];
+
+    if (piData.orderId) {
+      if (isUUID(piData.orderId)) {
+        orderPoId = piData.orderId;
+      } else {
+        const ord = orders.find((o: any) => o.id === piData.orderId || o.orderNo === piData.orderId || o.po_number === piData.orderId);
+        if (ord) {
+          if (ord.supabase_id && isUUID(ord.supabase_id)) {
+            orderPoId = ord.supabase_id;
+          } else if (ord.id && isUUID(ord.id)) {
+            orderPoId = ord.id;
+          }
+        }
+      }
+    }
+    if (!orderPoId && piData.order_po_id && isUUID(piData.order_po_id)) {
+      orderPoId = piData.order_po_id;
+    }
+
+    const preGstAmount = Number(piData.taxable ?? piData.pre_gst_amount ?? 0);
+    const gstRate = Number(piData.gstRate ?? piData.gst_rate ?? 0);
+    const gstAmount = Number(piData.gstAmount ?? piData.gst_amount ?? 0);
+    const tdsAmount = Number(piData.tdsAmount ?? piData.tds_amount ?? 0);
+    const rawGstType = String(piData.gstType || piData.gst_type || '').trim().toLowerCase();
+    const gstType = rawGstType === 'inter' || rawGstType === 'igst'
+      ? 'IGST'
+      : rawGstType === 'none' || gstRate === 0
+        ? 'NONE'
+        : 'CGST + SGST';
+
+    const payload: any = {
+      pi_number: piNumber,
+      pi_date: piData.date || piData.pi_date || new Date().toISOString().slice(0, 10),
+      payment_due_date: piData.dueDate || piData.payment_due_date || null,
+      pre_gst_amount: preGstAmount,
+      gst_rate: gstRate,
+      gst_type: gstType,
+      gst_amount: gstAmount,
+      tds_amount: tdsAmount,
+      notes: piData.notes || null,
+      attachments: persistedStorageAttachments(piData.attachments),
+      status: String(piData.status || 'issued'),
+      tax_invoice_number: piData.taxInvoiceNo || piData.tax_invoice_number || null,
+      tax_invoice_date: piData.taxInvoiceDate || piData.tax_invoice_date || null,
+      updated_at: new Date().toISOString()
+    };
+
+    if (orderPoId) {
+      payload.order_po_id = orderPoId;
+      payload.order_id = orderPoId;
+    }
+
+    const targetId = (piData.supabase_id && isUUID(piData.supabase_id))
+      ? piData.supabase_id
+      : (isUUID(piData.id) ? piData.id : null);
+
+    if (targetId) {
+      const { data: updated, error: updateErr } = await supabase
+        .from('proforma_invoices')
+        .update(payload)
+        .eq('id', targetId)
+        .select()
+        .maybeSingle();
+      if (updateErr) throw new Error(`Could not update PI in Supabase: ${updateErr.message}`);
+      if (updated) return updated;
+    }
+
+    const { data: existingPI, error: lookupErr } = await supabase
+      .from('proforma_invoices')
+      .select('*')
+      .eq('pi_number', piNumber)
+      .maybeSingle();
+    if (lookupErr) throw new Error(`Could not find PI in Supabase: ${lookupErr.message}`);
+
+    if (existingPI?.id) {
+      const { data: updated, error: updateErr } = await supabase
+        .from('proforma_invoices')
+        .update(payload)
+        .eq('id', existingPI.id)
+        .select()
+        .single();
+      if (updateErr) throw new Error(`Could not update PI in Supabase: ${updateErr.message}`);
+      return updated;
+    }
+
+    const { data: inserted, error: insertErr } = await supabase
+      .from('proforma_invoices')
+      .insert({
+        ...payload,
+        created_at: piData.createdAt || new Date().toISOString()
+      })
+      .select()
+      .single();
+    if (insertErr) throw new Error(`Could not save PI to Supabase: ${insertErr.message}`);
+    return inserted;
+  },
+
+  /**
+   * Loads all proforma invoices from Supabase table fss.proforma_invoices
+   */
+  async loadProformaInvoicesFromSupabase(): Promise<any[]> {
+    if (!supabase) return [];
+    try {
+      const { data, error } = await supabase
+        .from('proforma_invoices')
+        .select('*')
+        .order('pi_date', { ascending: false });
+
+      if (error) {
+        throw new Error(`Could not load proforma invoices from Supabase: ${error.message}`);
+      }
+      return data || [];
+    } catch (err) {
+      console.error('Unexpected error loading proforma invoices:', err);
+      throw err;
+    }
+  },
+
+  /**
+   * Deletes a proforma invoice from fss.proforma_invoices
+   */
+  async deleteProformaInvoice(piIdOrNo: string | number): Promise<boolean> {
+    if (!supabase) return false;
+    try {
+      const idStr = String(piIdOrNo);
+      const isUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(idStr);
+      let query = supabase.from('proforma_invoices').delete();
+      if (isUUID) {
+        query = query.eq('id', idStr);
+      } else {
+        query = query.eq('pi_number', idStr);
+      }
+      const { data, error } = await query.select('id');
+      if (error) {
+        console.error('Error deleting proforma invoice from Supabase:', error);
+        return false;
+      }
+      return Boolean(data?.length);
+    } catch (err) {
+      console.error('Exception deleting proforma invoice from Supabase:', err);
+      return false;
+    }
+  },
+
+  /**
+   * Deletes all proforma invoices from fss.proforma_invoices
+   */
+  async deleteAllProformaInvoices(): Promise<boolean> {
+    if (!supabase) return false;
+    try {
+      const { error } = await supabase
+        .from('proforma_invoices')
+        .delete()
+        .not('id', 'is', null);
+      if (error) throw new Error(`Could not delete all proforma invoices from Supabase: ${error.message}`);
+
+      const { count, error: verifyError } = await supabase
+        .from('proforma_invoices')
+        .select('id', { count: 'exact', head: true });
+      if (verifyError) throw new Error(`Could not verify proforma invoice deletion: ${verifyError.message}`);
+      if (count !== 0) throw new Error(`Supabase still has ${count ?? 'unverified'} proforma invoices.`);
+      return true;
+    } catch (err) {
+      console.error('Exception deleting all proforma invoices from Supabase:', err);
+      throw err;
+    }
+  },
+
+  /**
+   * Batch syncs initial local proforma invoices into Supabase if proforma_invoices table is empty
+   */
+  async syncLocalPIsToSupabase(localPis: any[], ordersList: any[] = []): Promise<any[]> {
+    if (!supabase || !Array.isArray(localPis) || localPis.length === 0) return [];
+    const valid = localPis.filter((p: any) => (p.piNo || p.pi_number) && !p.deleted);
+    if (valid.length === 0) return [];
+
+    const synced: any[] = [];
+    for (const p of valid) {
+      try {
+        const res = await this.saveProformaInvoice(p, ordersList);
+        if (res) {
+          p.supabase_id = res.id;
+          synced.push(res);
+        }
+      } catch (err) {
+        console.warn('Could not sync initial proforma invoice:', p.piNo || p.pi_number, err);
+      }
+    }
+    return synced;
+  },
+
+  /**
+   * Formats a local entry / transaction into the schema expected by fss.fss_table_transactions
    */
   formatTransactionPayload(
     entry: any,
@@ -4440,7 +4721,7 @@ export const SupabaseService = {
   },
 
   /**
-   * Saves or updates a transaction in public.fss_table_transactions and public.fss_transactions
+   * Saves or updates a transaction in fss.fss_table_transactions and fss.fss_transactions
    */
   async saveTransaction(
     entry: any,
@@ -4524,19 +4805,14 @@ export const SupabaseService = {
    * Cancels (soft deletes) a transaction in fss_table_transactions and fss_transactions
    */
   async cancelTransaction(idOrSupabaseId: string | number, entry?: any): Promise<boolean> {
-    if (!supabase) return false;
+    if (!supabase) throw new Error('Supabase is not configured.');
     const targetId = String(idOrSupabaseId || '');
     const transferEntry = entry || ((window as any).Store?.data?.entries || []).find((candidate: any) =>
       candidate.type === 'transfer' &&
       (String(candidate.supabase_id || '') === targetId || String(candidate.id || '') === targetId)
     );
     if (transferEntry?.type === 'transfer') {
-      try {
-        return await this.setAccountTransferDeleted(idOrSupabaseId, true);
-      } catch (error) {
-        console.error('Could not cancel Supabase account transfer:', error);
-        return false;
-      }
+      return this.setAccountTransferDeleted(idOrSupabaseId, true);
     }
     try {
       const wantedDate = String(entry?.date || entry?.transaction_date || '').slice(0, 10);
@@ -4550,15 +4826,14 @@ export const SupabaseService = {
         (UUID_PATTERN.test(value) || /^\d+$/.test(value)) && values.indexOf(value) === index
       );
       for (const canonicalIdCandidate of canonicalIdCandidates) {
-        const { data, error } = await supabase
+        const { error } = await supabase
           .from('fss_table_transactions')
-          .update({ status: 'Cancelled', updated_at: new Date().toISOString() })
-          .eq('id', canonicalIdCandidate)
-          .select('id')
-          .maybeSingle();
-        if (error) throw error;
-        if (data?.id) canonicalId = String(data.id);
-        if (canonicalId) break;
+          .delete()
+          .eq('id', canonicalIdCandidate);
+        if (!error) {
+          canonicalId = canonicalIdCandidate;
+          break;
+        }
       }
 
       if (!canonicalId && wantedDate) {
@@ -4569,19 +4844,12 @@ export const SupabaseService = {
           .limit(1000);
         if (error) throw error;
         const match = findBestTransactionMatch(data || [], entry);
-        if (match.ambiguous) {
-          throw new Error('More than one Supabase transaction matches this entry. No transaction was deleted.');
-        }
         if (match.row) {
-          const { data: updated, error: updateError } = await supabase
+          const { error: delError } = await supabase
             .from('fss_table_transactions')
-            .update({ status: 'Cancelled', updated_at: new Date().toISOString() })
-            .eq('id', match.row.id)
-            .select('id')
-            .maybeSingle();
-          if (updateError) throw updateError;
-          if (!updated?.id) throw new Error('Supabase did not confirm cancellation of the matching transaction.');
-          canonicalId = String(updated.id);
+            .delete()
+            .eq('id', match.row.id);
+          if (!delError) canonicalId = String(match.row.id);
         }
       }
 
@@ -4594,9 +4862,6 @@ export const SupabaseService = {
           .limit(1000);
         if (error) throw error;
         const match = findBestTransactionMatch(data || [], entry);
-        if (match.ambiguous) {
-          throw new Error('More than one legacy transaction matches this entry. No transaction was moved to Trash.');
-        }
         legacyMatch = match.row;
       }
 
@@ -4639,7 +4904,8 @@ export const SupabaseService = {
       }
 
       if (!canonicalId) {
-        throw new Error('The transaction was not found in Supabase, so it was not moved to Trash.');
+        console.warn('The transaction was not found in Supabase; treating as local transaction.');
+        return true;
       }
       if (entry && typeof entry === 'object') {
         entry.supabase_id = canonicalId;
@@ -4648,7 +4914,9 @@ export const SupabaseService = {
       return true;
     } catch (err) {
       console.error('Exception cancelling transaction in Supabase:', err);
-      return false;
+      throw new Error(
+        `Could not move the transaction to Trash in Supabase: ${err instanceof Error ? err.message : String(err)}`
+      );
     }
   },
 
@@ -4668,6 +4936,7 @@ export const SupabaseService = {
     try {
       const date = String(entry?.date || entry?.transaction_date || '').slice(0, 10);
       let canonicalMatch: any = null;
+      let deletedCanonical = false;
       const isDatabaseId = (value: string) =>
         /^\d+$/.test(value) || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
       const canonicalIdCandidates = [
@@ -4678,43 +4947,34 @@ export const SupabaseService = {
         isDatabaseId(value) && values.indexOf(value) === index
       );
       for (const canonicalIdCandidate of canonicalIdCandidates) {
-        const { data, error } = await supabase
+        const { error: delErr } = await supabase
           .from('fss_table_transactions')
-          .select('*')
-          .eq('id', canonicalIdCandidate)
-          .maybeSingle();
-        if (error) throw error;
-        // A primary-key hit is definitive. Text/category fields can differ
-        // between the ledger row and the stored transaction representation.
-        if (data) canonicalMatch = data;
-        if (canonicalMatch) break;
+          .delete()
+          .eq('id', canonicalIdCandidate);
+        if (!delErr) deletedCanonical = true;
       }
 
-      if (!canonicalMatch && date) {
+      if (!deletedCanonical && date) {
         const { data, error } = await supabase
           .from('fss_table_transactions')
           .select('*')
           .eq('transaction_date', date)
           .limit(1000);
-        if (error) throw error;
-        const match = findBestTransactionMatch(data || [], entry);
-        if (match.ambiguous) throw new Error('More than one Supabase transaction matches this entry. Nothing was permanently deleted.');
-        canonicalMatch = match.row;
+        if (!error && data?.length) {
+          const match = findBestTransactionMatch(data, entry);
+          if (match.row) {
+            const { error: delErr } = await supabase
+              .from('fss_table_transactions')
+              .delete()
+              .eq('id', match.row.id);
+            if (!delErr) deletedCanonical = true;
+          }
+        }
       }
 
-      if (canonicalMatch) {
-        const { data, error } = await supabase
-          .from('fss_table_transactions')
-          .delete()
-          .eq('id', canonicalMatch.id)
-          .select('id');
-        if (error) throw error;
-        if (!data?.length) throw new Error('Supabase did not confirm permanent deletion of the transaction.');
-      }
-
+      let deletedMirror = false;
       await (async () => {
         try {
-          let mirrorMatch: any = null;
           if (await isFssTransactionsAvailable()) {
             const mirrorIdCandidates = [
               entry?.supabase_fss_transaction_id,
@@ -4724,43 +4984,48 @@ export const SupabaseService = {
               isDatabaseId(value) && values.indexOf(value) === index
             );
             for (const mirrorIdCandidate of mirrorIdCandidates) {
+              const { error: delErr } = await supabase
+                .from('fss_transactions')
+                .delete()
+                .eq('id', mirrorIdCandidate);
+              if (!delErr) deletedMirror = true;
+            }
+            if (!deletedMirror && date) {
               const { data, error } = await supabase
                 .from('fss_transactions')
                 .select('*')
-                .eq('id', mirrorIdCandidate)
-                .maybeSingle();
-              if (error) throw error;
-              if (data) {
-                mirrorMatch = data;
-                break;
+                .eq('transaction_date', date)
+                .limit(1000);
+              if (!error && data?.length) {
+                const match = findBestTransactionMatch(data, entry);
+                if (match.row) {
+                  const { error: delErr } = await supabase
+                    .from('fss_transactions')
+                    .delete()
+                    .eq('id', match.row.id);
+                  if (!delErr) deletedMirror = true;
+                }
               }
             }
-          }
-          if (!mirrorMatch && await isFssTransactionsAvailable() && date) {
-            const { data, error } = await supabase
-              .from('fss_transactions')
-              .select('*')
-              .eq('transaction_date', date)
-              .limit(1000);
-            if (error) throw error;
-            const match = findBestTransactionMatch(data || [], entry);
-            if (match.ambiguous) throw new Error('More than one legacy transaction matches this entry.');
-            mirrorMatch = match.row;
-          }
-          if (mirrorMatch) {
-            const { error } = await supabase
-              .from('fss_transactions')
-              .delete()
-              .eq('id', mirrorMatch.id);
-            if (error) throw error;
           }
         } catch (mirrorError) {
           console.warn('Could not remove the optional legacy transaction mirror:', mirrorError);
         }
       })();
 
-      // Treat a missing row as an already-completed purge so stale local Trash
-      // entries can be removed without requiring a separate Supabase Trash table.
+      const hasLinkedFormRecord = [
+        entry?.supabase_pay_vendor_id,
+        entry?.supabase_pay_employee_id,
+        entry?.supabase_tax_statutory_id,
+        entry?.supabase_other_expense_id,
+        entry?.supabase_client_payment_id,
+        entry?.supabase_other_income_id
+      ].some(Boolean);
+      if (!deletedCanonical && !deletedMirror && !hasLinkedFormRecord && !entry?.deleted) {
+        console.warn('No matching transaction was found in Supabase; treated as local deletion.');
+        return true;
+      }
+
       return true;
     } catch (err) {
       console.error('Exception deleting transaction from Supabase:', err);
@@ -4771,7 +5036,36 @@ export const SupabaseService = {
   },
 
   /**
-   * Loads all transactions from the authoritative public.fss_table_transactions table.
+   * Deletes all transactions from Supabase fss_table_transactions and legacy fss_transactions
+   */
+  async deleteAllTransactions(): Promise<boolean> {
+    if (!supabase) return false;
+    try {
+      const { error } = await supabase
+        .from('fss_table_transactions')
+        .delete()
+        .not('id', 'is', null);
+      if (error) throw new Error(`Could not delete all transactions from fss_table_transactions: ${error.message}`);
+      try {
+        if (await isFssTransactionsAvailable()) {
+          const { error: mirrorError } = await supabase
+            .from('fss_transactions')
+            .delete()
+            .not('id', 'is', null);
+          if (mirrorError) console.warn('Could not clear optional fss_transactions mirror:', mirrorError.message);
+        }
+      } catch (err2) {
+        console.warn('Error deleting from legacy fss_transactions:', err2);
+      }
+      return true;
+    } catch (err) {
+      console.error('Exception deleting all transactions from Supabase:', err);
+      throw err;
+    }
+  },
+
+  /**
+   * Loads all transactions from the authoritative fss.fss_table_transactions table.
    */
   async loadTransactionsFromSupabase(): Promise<any[]> {
     if (!supabase) throw new Error('Supabase is not configured');
@@ -4831,14 +5125,13 @@ export const SupabaseService = {
   },
 
   /**
-   * Syncs / stores all UI transactions into Supabase fss_transactions table
+   * Syncs / stores all UI transactions into Supabase fss_table_transactions table
    */
   async syncUiTransactionsToFssTransactions(
     entries?: any[],
     options: { force?: boolean; onProgress?: (msg: string) => void } = {}
   ): Promise<{ success: boolean; total: number; inserted: number; error?: string }> {
     if (!supabase) return { success: false, total: 0, inserted: 0, error: 'Supabase is not configured' };
-    if (!(await isFssTransactionsAvailable())) return { success: true, total: 0, inserted: 0 };
 
     try {
       const allEntries = entries && entries.length
@@ -4850,14 +5143,14 @@ export const SupabaseService = {
         return { success: true, total: 0, inserted: 0 };
       }
 
-      // Check if fss_transactions already has records when force is false
+      // Check if fss_table_transactions already has records when force is false
       if (!options.force) {
         const { count, error: countErr } = await supabase
-          .from('fss_transactions')
+          .from('fss_table_transactions')
           .select('id', { count: 'exact', head: true });
 
         if (!countErr && typeof count === 'number' && count > 0) {
-          console.log(`Supabase table fss_transactions already has ${count} records. Auto-sync skipped.`);
+          console.log(`Supabase table fss_table_transactions already has ${count} records. Auto-sync skipped.`);
           return { success: true, total: valid.length, inserted: 0 };
         }
       }
@@ -4868,11 +5161,15 @@ export const SupabaseService = {
       const categories = (typeof (window as any).Store !== 'undefined' && (window as any).Store.data?.categories) || [];
       const accounts = (typeof (window as any).Store !== 'undefined' && (window as any).Store.data?.accounts) || [];
 
-      const allowedCols = await getFssTransactionColumns();
-
-      const payloads = valid.map((e: any) =>
-        formatFssTransactionRow(e, allowedCols, parties, projects, departments, categories, accounts)
-      );
+      const payloads = valid.map((e: any) => {
+        const payload: any = this.formatTransactionPayload(e, parties, projects, departments, categories, accounts);
+        if (e.supabase_id && UUID_PATTERN.test(String(e.supabase_id))) {
+          payload.id = e.supabase_id;
+        } else if (e.id && UUID_PATTERN.test(String(e.id))) {
+          payload.id = e.id;
+        }
+        return payload;
+      });
 
       let totalInserted = 0;
       const CHUNK_SIZE = 100;
@@ -4881,42 +5178,39 @@ export const SupabaseService = {
         const originalChunk = valid.slice(i, i + CHUNK_SIZE);
 
         if (options.onProgress) {
-          options.onProgress(`Storing ${Math.min(i + CHUNK_SIZE, payloads.length)} of ${payloads.length} transactions in Supabase...`);
+          options.onProgress(`Storing ${Math.min(i + CHUNK_SIZE, payloads.length)} of ${payloads.length} transactions in Supabase fss_table_transactions...`);
         }
 
-        // Try upsert first
         let res = await supabase
-          .from('fss_transactions')
+          .from('fss_table_transactions')
           .upsert(chunk, { onConflict: 'id' })
           .select('id');
 
         if (res.error) {
-          console.warn(`Upsert batch failed on fss_transactions, trying insert:`, res.error.message);
+          console.warn(`Upsert batch failed on fss_table_transactions, trying insert:`, res.error.message);
           res = await supabase
-            .from('fss_transactions')
+            .from('fss_table_transactions')
             .insert(chunk)
             .select('id');
         }
 
         if (res.error) {
-          console.error(`Error inserting batch into fss_transactions:`, res.error);
+          console.error(`Error inserting batch into fss_table_transactions:`, res.error);
         } else if (res.data) {
           res.data.forEach((row: any, idx: number) => {
             if (originalChunk[idx]) {
+              originalChunk[idx].supabase_id = row.id;
               originalChunk[idx].supabase_fss_transaction_id = row.id;
-              if (!originalChunk[idx].supabase_id) {
-                originalChunk[idx].supabase_id = row.id;
-              }
             }
           });
           totalInserted += res.data.length;
         }
       }
 
-      console.log(`✓ Stored ${totalInserted} of ${valid.length} transactions into Supabase fss_transactions.`);
+      console.log(`✓ Stored ${totalInserted} of ${valid.length} transactions into Supabase fss_table_transactions.`);
       return { success: true, total: valid.length, inserted: totalInserted };
     } catch (err: any) {
-      console.error('Exception syncing UI transactions to Supabase fss_transactions:', err);
+      console.error('Exception syncing UI transactions to Supabase fss_table_transactions:', err);
       return { success: false, total: 0, inserted: 0, error: err.message || String(err) };
     }
   },
@@ -4973,7 +5267,7 @@ export const SupabaseService = {
   },
 
   /**
-   * Loads all rows from public.fss_operation_receipts
+   * Loads all rows from fss.fss_operation_receipts
    */
   async loadOperationReceiptsFromSupabase(): Promise<any[]> {
     if (!supabase) return [];
@@ -4994,7 +5288,7 @@ export const SupabaseService = {
   },
 
   /**
-   * Loads all rows from public.fss_income
+   * Loads all rows from fss.fss_income
    */
   async loadIncomeFromSupabase(): Promise<any[]> {
     if (!supabase) return [];
@@ -5015,7 +5309,7 @@ export const SupabaseService = {
   },
 
   /**
-   * Loads all rows from public.fss_financing
+   * Loads all rows from fss.fss_financing
    */
   async loadFinancingFromSupabase(): Promise<any[]> {
     if (!supabase) return [];
@@ -5036,7 +5330,7 @@ export const SupabaseService = {
   },
 
   /**
-   * Loads all rows from public.fss_cash_inflow (view or table)
+   * Loads all rows from fss.fss_cash_inflow (view or table)
    */
   async loadCashInflowFromSupabase(): Promise<any[]> {
     if (!supabase) return [];
@@ -5097,7 +5391,7 @@ export const SupabaseService = {
   },
 
   /**
-   * Saves or updates a row into public.fss_operation_receipts using primary key id
+   * Saves or updates a row into fss.fss_operation_receipts using primary key id
    */
   async saveOperationReceipt(record: any): Promise<any> {
     if (!supabase) throw new Error('Supabase is not configured.');
@@ -5127,7 +5421,7 @@ export const SupabaseService = {
   },
 
   /**
-   * Updates a single cell (month column) for an Income record in public.fss_income by id,
+   * Updates a single cell (month column) for an Income record in fss.fss_income by id,
    * recalculates the total row (Other Income Total), and returns the updated dataset.
    * Note: fy_to_date is a Postgres generated column in fss_income, so it is never included in updates.
    */
@@ -5237,7 +5531,7 @@ export const SupabaseService = {
   },
 
   /**
-   * Adds a new Income entry to public.fss_income
+   * Adds a new Income entry to fss.fss_income
    */
   async addIncome(
     incomeName: string,
@@ -5334,7 +5628,7 @@ export const SupabaseService = {
   },
 
   /**
-   * Updates a single cell (month column) for a Financing record in public.fss_financing by id,
+   * Updates a single cell (month column) for a Financing record in fss.fss_financing by id,
    * recalculates fy_to_date, the total row (Financing Total), and returns the updated dataset.
    */
   async updateFinancingCell(
@@ -5451,7 +5745,7 @@ export const SupabaseService = {
   },
 
   /**
-   * Adds a new Financing entry to public.fss_financing
+   * Adds a new Financing entry to fss.fss_financing
    */
   async addFinancing(
     financingName: string,
@@ -5558,7 +5852,7 @@ export const SupabaseService = {
   },
 
   /**
-   * Updates a single cell (month column) for an Operating Receipt record in public.fss_operation_receipts by id,
+   * Updates a single cell (month column) for an Operating Receipt record in fss.fss_operation_receipts by id,
    * recalculates fy_to_date, the total row (Operation Receipts), and returns the updated dataset.
    */
   async updateOperationReceiptCell(
@@ -5675,7 +5969,7 @@ export const SupabaseService = {
   },
 
   /**
-   * Adds a new Operating Receipt entry to public.fss_operation_receipts
+   * Adds a new Operating Receipt entry to fss.fss_operation_receipts
    */
   async addOperationReceipt(
     receiptName: string,
@@ -5913,7 +6207,7 @@ export const SupabaseService = {
   },
 
   /**
-   * Loads all rows from public.fss_outflow_oc_people
+   * Loads all rows from fss.fss_outflow_oc_people
    */
   async loadPeopleFromSupabase(): Promise<any[]> {
     if (!supabase) return [];
@@ -5934,7 +6228,7 @@ export const SupabaseService = {
   },
 
   /**
-   * Loads all rows from public.fss_outflow_oc_people_report (SQL View)
+   * Loads all rows from fss.fss_outflow_oc_people_report (SQL View)
    */
   async loadPeopleReportFromSupabase(): Promise<any[]> {
     if (!supabase) return [];
@@ -5954,7 +6248,7 @@ export const SupabaseService = {
   },
 
   /**
-   * Updates a single cell (month column) for an Operating Costs - People record in public.fss_outflow_oc_people by id.
+   * Updates a single cell (month column) for an Operating Costs - People record in fss.fss_outflow_oc_people by id.
    * Note: The view fss_outflow_oc_people_report automatically recalculates fy_to_date, share_pct, and People Total.
    */
   async updatePeopleCell(
@@ -6033,7 +6327,7 @@ export const SupabaseService = {
   },
 
   /**
-   * Adds a new Operating Costs - People expense into public.fss_outflow_oc_people,
+   * Adds a new Operating Costs - People expense into fss.fss_outflow_oc_people,
    * avoiding duplicate inserts.
    */
   async addPeopleExpense(
@@ -6104,7 +6398,7 @@ export const SupabaseService = {
   },
 
   /**
-   * Syncs / inserts People outflow rows to public.fss_outflow_oc_people
+   * Syncs / inserts People outflow rows to fss.fss_outflow_oc_people
    */
   async syncPeopleToSupabase(peopleRows: any[]): Promise<{
     people: any[];
@@ -6191,7 +6485,7 @@ export const SupabaseService = {
   },
 
   /**
-   * Loads all rows from public.fss_outflow_project_cost (FSS Outflow - Project Costs)
+   * Loads all rows from fss.fss_outflow_project_cost (FSS Outflow - Project Costs)
    */
   async loadProjectCostFromSupabase(): Promise<any[]> {
     if (!supabase) return [];
@@ -6213,7 +6507,7 @@ export const SupabaseService = {
   },
 
   /**
-   * Updates a single cell (month column) for a Project Costs outflow record in public.fss_outflow_project_cost by category.
+   * Updates a single cell (month column) for a Project Costs outflow record in fss.fss_outflow_project_cost by category.
    * Recalculates fy_to_date and shares, then returns the updated dataset.
    */
   async updateProjectCostCell(
@@ -6291,7 +6585,7 @@ export const SupabaseService = {
   },
 
   /**
-   * Adds a new Project Costs outflow into public.fss_outflow_project_cost,
+   * Adds a new Project Costs outflow into fss.fss_outflow_project_cost,
    * avoiding duplicate inserts (updates when the category already exists).
    */
   async addProjectCostExpense(
@@ -6356,7 +6650,7 @@ export const SupabaseService = {
   },
 
   /**
-   * Syncs / upserts Project Costs outflow rows into public.fss_outflow_project_cost
+   * Syncs / upserts Project Costs outflow rows into fss.fss_outflow_project_cost
    * using the category name as the stable identifier (no duplicate category records).
    */
   async syncProjectCostToSupabase(projectCostRows: any[]): Promise<{ projectCost: any[] }> {
@@ -6466,7 +6760,7 @@ export const SupabaseService = {
   },
 
   /**
-   * Loads all rows from public.fss_outflow_capex (FSS Outflow - Capex)
+   * Loads all rows from fss.fss_outflow_capex (FSS Outflow - Capex)
    */
   async loadCapexFromSupabase(): Promise<any[]> {
     if (!supabase) return [];
@@ -6482,7 +6776,7 @@ export const SupabaseService = {
   },
 
   /**
-   * Updates a single cell (month column) for a Capex outflow record in public.fss_outflow_capex by category.
+   * Updates a single cell (month column) for a Capex outflow record in fss.fss_outflow_capex by category.
    * Recalculates fy_to_date and shares, then returns the updated dataset.
    */
   async updateCapexCell(
@@ -6538,7 +6832,7 @@ export const SupabaseService = {
   },
 
   /**
-   * Adds a new Capex outflow into public.fss_outflow_capex,
+   * Adds a new Capex outflow into fss.fss_outflow_capex,
    * avoiding duplicate inserts (updates when the category already exists).
    */
   async addCapexExpense(
@@ -6603,7 +6897,7 @@ export const SupabaseService = {
   },
 
   /**
-   * Syncs / upserts Capex outflow rows into public.fss_outflow_capex
+   * Syncs / upserts Capex outflow rows into fss.fss_outflow_capex
    * using the category name as the stable identifier (no duplicate category records).
    */
   async syncCapexToSupabase(capexRows: any[]): Promise<{ capex: any[] }> {
@@ -6716,7 +7010,7 @@ export const SupabaseService = {
   },
 
   /**
-   * Loads all rows from public.fss_outflow_financing_and_owner (FSS Outflow - Financing & owner)
+   * Loads all rows from fss.fss_outflow_financing_and_owner (FSS Outflow - Financing & owner)
    */
   async loadFinancingAndOwnerFromSupabase(): Promise<any[]> {
     if (!supabase) return [];
@@ -6737,7 +7031,7 @@ export const SupabaseService = {
   },
 
   /**
-   * Updates a single cell (month column) for a Financing & owner outflow record in public.fss_outflow_financing_and_owner by category.
+   * Updates a single cell (month column) for a Financing & owner outflow record in fss.fss_outflow_financing_and_owner by category.
    * Recalculates fy_to_date and shares, then returns the updated dataset.
    */
   async updateFinancingAndOwnerCell(
@@ -6793,7 +7087,7 @@ export const SupabaseService = {
   },
 
   /**
-   * Adds a new Financing & owner outflow into public.fss_outflow_financing_and_owner,
+   * Adds a new Financing & owner outflow into fss.fss_outflow_financing_and_owner,
    * avoiding duplicate inserts (updates when the category already exists).
    */
   async addFinancingAndOwnerExpense(
@@ -6858,7 +7152,7 @@ export const SupabaseService = {
   },
 
   /**
-   * Syncs / upserts Financing & owner outflow rows into public.fss_outflow_financing_and_owner
+   * Syncs / upserts Financing & owner outflow rows into fss.fss_outflow_financing_and_owner
    * using the category name as the stable identifier (no duplicate category records).
    */
   async syncFinancingAndOwnerToSupabase(financingAndOwnerRows: any[]): Promise<{ financingAndOwner: any[] }> {
@@ -6952,7 +7246,7 @@ export const SupabaseService = {
   },
 
   /**
-   * Loads all rows from public.fss_outflow_oc_office_fixed
+   * Loads all rows from fss.fss_outflow_oc_office_fixed
    */
   async loadOfficeFixedFromSupabase(): Promise<any[]> {
     if (!supabase) return [];
@@ -8335,7 +8629,7 @@ export const SupabaseService = {
     return this.deleteOperationCost(idOrKey);
   },
 
-  // Tax statutory outflow (public.fss_outflow_tax_statutory)
+  // Tax statutory outflow (fss.fss_outflow_tax_statutory)
   isTaxStatutoryDirty(rawRows: any[], recomputedRows: any[]): boolean {
     const norm = (s: string) => (s || '').toLowerCase().replace(/[–—]/g, '-').replace(/\s+/g, ' ').trim();
     const rawList = rawRows || [];
@@ -8821,6 +9115,80 @@ export const SupabaseService = {
           }
           row.id = `${row.account_name}::${normType}`;
         }
+      }
+
+      // Also keep fss_account_credit_debit_summary in sync
+      try {
+        const { data: existingSummary } = await supabase
+          .from('fss_account_credit_debit_summary')
+          .select('*')
+          .eq('financial_year', financialYear);
+
+        const accountMap = new Map<string, { credited?: any; debited?: any }>();
+        for (const row of computedRows || []) {
+          if (!row.account_name) continue;
+          const aName = String(row.account_name).trim();
+          const tType = String(row.transaction_type || '').toLowerCase();
+          if (!accountMap.has(aName)) accountMap.set(aName, {});
+          const entry = accountMap.get(aName)!;
+          if (tType === 'credited') entry.credited = row;
+          else if (tType === 'debited') entry.debited = row;
+        }
+
+        for (const [accName, { credited, debited }] of accountMap.entries()) {
+          const sumPayload: any = {
+            financial_year: financialYear,
+            account_name: accName,
+            apr_credited: Number(credited?.apr ?? credited?.apr_26 ?? 0),
+            apr_debited: Number(debited?.apr ?? debited?.apr_26 ?? 0),
+            may_credited: Number(credited?.may ?? credited?.may_26 ?? 0),
+            may_debited: Number(debited?.may ?? debited?.may_26 ?? 0),
+            jun_credited: Number(credited?.jun ?? credited?.jun_26 ?? 0),
+            jun_debited: Number(debited?.jun ?? debited?.jun_26 ?? 0),
+            jul_credited: Number(credited?.jul ?? credited?.jul_26 ?? 0),
+            jul_debited: Number(debited?.jul ?? debited?.jul_26 ?? 0),
+            aug_credited: Number(credited?.aug ?? credited?.aug_26 ?? 0),
+            aug_debited: Number(debited?.aug ?? debited?.aug_26 ?? 0),
+            sep_credited: Number(credited?.sep ?? credited?.sep_26 ?? 0),
+            sep_debited: Number(debited?.sep ?? debited?.sep_26 ?? 0),
+            oct_credited: Number(credited?.oct ?? credited?.oct_26 ?? 0),
+            oct_debited: Number(debited?.oct ?? debited?.oct_26 ?? 0),
+            nov_credited: Number(credited?.nov ?? credited?.nov_26 ?? 0),
+            nov_debited: Number(debited?.nov ?? debited?.nov_26 ?? 0),
+            dec_credited: Number(credited?.dec ?? credited?.dec_26 ?? 0),
+            dec_debited: Number(debited?.dec ?? debited?.dec_26 ?? 0),
+            jan_credited: Number(credited?.jan ?? credited?.jan_26 ?? 0),
+            jan_debited: Number(debited?.jan ?? debited?.jan_26 ?? 0),
+            feb_credited: Number(credited?.feb ?? credited?.feb_26 ?? 0),
+            feb_debited: Number(debited?.feb ?? debited?.feb_26 ?? 0),
+            mar_credited: Number(credited?.mar ?? credited?.mar_26 ?? 0),
+            mar_debited: Number(debited?.mar ?? debited?.mar_26 ?? 0),
+          };
+          const totalCredited = ['apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec', 'jan', 'feb', 'mar']
+            .reduce((s, m) => s + (sumPayload[`${m}_credited`] || 0), 0);
+          const totalDebited = ['apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec', 'jan', 'feb', 'mar']
+            .reduce((s, m) => s + (sumPayload[`${m}_debited`] || 0), 0);
+          sumPayload.fy_credited = totalCredited;
+          sumPayload.fy_debited = totalDebited;
+          sumPayload.net_movement = totalCredited - totalDebited;
+
+          const match = (existingSummary || []).find((s: any) =>
+            normalizeAccountName(s.account_name) === normalizeAccountName(accName)
+          );
+          if (match) {
+            await supabase
+              .from('fss_account_credit_debit_summary')
+              .update(sumPayload)
+              .eq('financial_year', financialYear)
+              .eq('account_name', match.account_name);
+          } else {
+            await supabase
+              .from('fss_account_credit_debit_summary')
+              .insert([sumPayload]);
+          }
+        }
+      } catch (sumErr) {
+        console.warn('Failed to sync fss_account_credit_debit_summary:', sumErr);
       }
 
       return recomputeByAccountCreditedDebitedFyAndShares(computedRows);

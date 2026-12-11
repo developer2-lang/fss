@@ -91,23 +91,23 @@ function recordSupabaseAudit(
   const user = (window as any).api?.me?.();
   const writeAuditLog = (window as any).__writeSupabaseAuditLog;
   if (typeof writeAuditLog !== 'function') {
-    const error = new Error('Supabase audit log service is unavailable.');
-    console.error(error);
-    (window as any).IuovaCore?.toast?.(error.message, 'error');
     return Promise.resolve(null);
   }
+  const safeAction = ['create', 'update', 'delete', 'restore', 'lock', 'unlock', 'skip', 'reset'].includes(action)
+    ? action
+    : (action === 'purge' || action === 'trash' ? 'delete' : 'update');
+
   return writeAuditLog({
     ts: new Date().toISOString(),
     userId: String(user?.id || ''),
     userName: String(user?.name || ''),
-    action,
+    action: safeAction,
     entity,
     entityId: String(entityId),
     summary,
     changes: { before: before ?? null, after: after ?? null }
   }).catch((error: any) => {
-    console.error('Supabase audit log write failed:', error);
-    (window as any).IuovaCore?.toast?.(auditFailureMessage(error), 'error');
+    console.warn('Supabase audit log write warning:', error);
     return null;
   });
 }
@@ -131,9 +131,9 @@ function transactionAuditSummary(transaction: any): string {
     transaction?.project || findName('projects', transaction?.projectId);
   const transferAccounts = [
     transaction?.transfer_from_account_name || transaction?.transferFromAccountName ||
-      findName('accounts', transaction?.accountId),
+    findName('accounts', transaction?.accountId),
     transaction?.transfer_to_account_name || transaction?.transferToAccountName ||
-      findName('accounts', transaction?.toAccountId)
+    findName('accounts', transaction?.toAccountId)
   ].filter(Boolean);
   return [
     `${typeLabel} ₹${amountLabel}`,
@@ -192,9 +192,9 @@ function syncCreditedDebitedFromEntries(entries?: any[]): Promise<void> {
   const sync = async () => {
     const currentFy = (typeof S !== 'undefined' && S.fy) ? S.fy : 2026;
     const getEffectiveEntries = (window as any).__getAllDeduplicatedTransactions;
-    const effectiveEntries = typeof getEffectiveEntries === 'function'
-      ? getEffectiveEntries()
-      : entries || Store.data?.entries || [];
+    const effectiveEntries = entries !== undefined
+      ? entries
+      : (typeof getEffectiveEntries === 'function' ? getEffectiveEntries() : Store.data?.entries || []);
     const computedCD = computeByAccountCreditedDebitedRows(
       effectiveEntries,
       Store.data?.fss_by_account_credited_debited || [],
@@ -234,6 +234,7 @@ export interface CloudStatus {
   bankAccountCount?: number;
   categoryCount?: number;
   orderCount?: number;
+  piCount?: number;
   transactionCount?: number;
   operationReceiptCount?: number;
   incomeCount?: number;
@@ -739,10 +740,19 @@ export function convertFssOrderToLocal(
 
   // Resolve documents / attachments
   const rawDocs = so.fss_table_order_documents || so.documents || [];
-  let attachments = rawDocs.map((doc: any) => ({
+  let attachments = Array.isArray(det.attachments) ? det.attachments.map((attachment: any) => ({
+    id: attachment.id,
+    name: attachment.name || attachment.file_name || 'Attachment',
+    storagePath: attachment.storagePath || attachment.storage_path || attachment.path || '',
+    url: attachment.url || '',
+    type: attachment.type || attachment.content_type || '',
+    size: Number(attachment.size ?? attachment.file_size_bytes) || 0
+  })) : [];
+
+  if (attachments.length === 0) attachments = rawDocs.map((doc: any) => ({
     id: doc.id,
     name: doc.file_name,
-    path: doc.storage_path,
+    storagePath: doc.storage_path,
     type: doc.content_type || '',
     size: Number(doc.file_size_bytes) || 0
   }));
@@ -751,7 +761,7 @@ export function convertFssOrderToLocal(
     attachments = [{
       id: det.id,
       name: det.document_name || 'Attachment',
-      path: det.document_path || det.document_url || '',
+      storagePath: det.document_path || '',
       url: det.document_url || ''
     }];
   }
@@ -859,6 +869,87 @@ function computeUiOrderBookRows(
     ...Object.fromEntries(monthKeys.map(month => [month, Math.round(Number(row[month]) * 100) / 100])),
     fy_to_date: Math.round(Number(row.fy_to_date) * 100) / 100
   }));
+// Convert Supabase fss.proforma_invoices rows into CRM PI format
+export function convertFssPIToLocal(
+  spi: any,
+  existingPis: any[] = [],
+  orders: any[] = [],
+  _parties: any[] = [],
+  _projects: any[] = []
+) {
+  const piNum = (spi.pi_number || spi.piNo || '').trim();
+  const match = (existingPis || []).find((p: any) =>
+    (p.supabase_id && p.supabase_id === spi.id) ||
+    (p.piNo && p.piNo.trim().toLowerCase() === piNum.toLowerCase())
+  );
+  const localId = match ? match.id : (spi.id ? `pi_${spi.id}` : `pi_${Date.now()}`);
+
+  // Resolve order, client, project
+  let orderId = match?.orderId || '';
+  let clientId = match?.clientId || '';
+  let projectId = match?.projectId || '';
+
+  if (spi.order_po_id || spi.order_id) {
+    const oMatch = (orders || []).find((o: any) =>
+      o.supabase_id === spi.order_po_id ||
+      o.id === spi.order_po_id ||
+      o.supabase_id === spi.order_id ||
+      o.id === spi.order_id ||
+      (o.orderNo && spi.order_id && String(o.orderNo).toLowerCase() === String(spi.order_id).toLowerCase())
+    );
+    if (oMatch) {
+      orderId = oMatch.id;
+      clientId = oMatch.clientId || clientId;
+      projectId = oMatch.projectId || projectId;
+    }
+  }
+
+  const taxable = Number(spi.pre_gst_amount ?? match?.taxable ?? 0);
+  const gstRate = Number(spi.gst_rate ?? match?.gstRate ?? 18);
+  const gstAmount = Number(spi.gst_amount ?? match?.gstAmount ?? 0);
+  const rawGstType = String(spi.gst_type ?? match?.gstType ?? '').trim().toLowerCase();
+  const gstType = rawGstType === 'igst' || rawGstType === 'inter'
+    ? 'inter'
+    : rawGstType === 'none' || gstRate === 0
+      ? 'none'
+      : 'intra';
+  const total = Number(spi.total_amount ?? (taxable + gstAmount));
+  const tdsAmount = Number(spi.tds_amount ?? match?.tdsAmount ?? 0);
+  const tdsRate = Number(match?.tdsRate ?? (taxable > 0 && tdsAmount > 0 ? Math.round((tdsAmount / taxable) * 100) : 10));
+
+  return {
+    id: localId,
+    supabase_id: spi.id,
+    orderId,
+    clientId,
+    projectId,
+    piNo: piNum,
+    date: spi.pi_date || new Date().toISOString().slice(0, 10),
+    dueDate: spi.payment_due_date || spi.pi_date || new Date().toISOString().slice(0, 10),
+    milestone: match?.milestone || 'Milestone 1',
+    taxable,
+    total,
+    gstRate,
+    gstType,
+    gstAmount,
+    tdsRate,
+    tdsAmount,
+    status: (spi.status || match?.status || 'issued') as 'issued' | 'part' | 'paid' | 'cancelled',
+    notes: spi.notes ?? match?.notes ?? '',
+    taxInvoiceNo: spi.tax_invoice_number ?? match?.taxInvoiceNo ?? '',
+    taxInvoiceDate: spi.tax_invoice_date ?? match?.taxInvoiceDate ?? null,
+    attachments: Array.isArray(spi.attachments)
+      ? spi.attachments.map((attachment: any) => ({
+        id: attachment.id,
+        name: attachment.name || attachment.file_name || 'Attachment',
+        storagePath: attachment.storagePath || attachment.storage_path || attachment.path || '',
+        url: attachment.url || '',
+        type: attachment.type || attachment.content_type || '',
+        size: Number(attachment.size ?? attachment.file_size_bytes) || 0
+      }))
+      : match?.attachments || [],
+    deleted: false
+  };
 }
 
 // Convert Supabase fss_table_transactions rows into CRM entry format
@@ -1138,10 +1229,10 @@ export function deduplicateEntries(entries: any[]): any[] {
 
   const validEntries = hasSupabaseEntries
     ? (entries || []).filter((e: any) => Boolean(
-        e.supabase_id || e.supabase_tax_statutory_id || e.supabase_other_expense_id ||
-        e.supabase_client_payment_id || e.supabase_other_income_id || e.supabase_vendor_id ||
-        e.supabase_employee_id || e.isUserCreated || e.deleted
-      ))
+      e.supabase_id || e.supabase_tax_statutory_id || e.supabase_other_expense_id ||
+      e.supabase_client_payment_id || e.supabase_other_income_id || e.supabase_vendor_id ||
+      e.supabase_employee_id || e.isUserCreated || e.deleted
+    ))
     : (entries || []);
 
   // Sort so real Supabase entries (with supabase_id) come first, then latest by date
@@ -1446,7 +1537,7 @@ export const App: React.FC = () => {
       const accRec = convertFssBankAccountToLocal(newAcc);
       const existingIdx = Store.data.accounts.findIndex(
         (a: any) => (a.supabase_id && a.supabase_id === newAcc.id) ||
-                    (a.name && a.name.trim().toLowerCase() === newAcc.account_name.trim().toLowerCase())
+          (a.name && a.name.trim().toLowerCase() === newAcc.account_name.trim().toLowerCase())
       );
       const previous = existingIdx >= 0 ? { ...Store.data.accounts[existingIdx] } : null;
       if (existingIdx >= 0) {
@@ -1475,7 +1566,7 @@ export const App: React.FC = () => {
       const catRec = convertFssCategoryToLocal(newCat, Store.data.categories);
       const existingIdx = Store.data.categories.findIndex(
         (c: any) => (c.supabase_id && c.supabase_id === newCat.id) ||
-                    (c.name && c.name.trim().toLowerCase() === (newCat.category_name || '').trim().toLowerCase())
+          (c.name && c.name.trim().toLowerCase() === (newCat.category_name || '').trim().toLowerCase())
       );
       const previous = existingIdx >= 0 ? { ...Store.data.categories[existingIdx] } : null;
       if (existingIdx >= 0) {
@@ -1672,7 +1763,7 @@ export const App: React.FC = () => {
           (project: any) => convertFssProjectToLocal(project, Store.data.parties || [], Store.data.departments || []),
           (local: any, remote: any) => local.supabase_id === remote.id ||
             String(local.code || local.project_code || '').trim().toLowerCase() ===
-              String(remote.project_code || '').trim().toLowerCase()
+            String(remote.project_code || '').trim().toLowerCase()
         );
         Store.persist();
         render({ keepScroll: true });
@@ -1812,60 +1903,28 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  // Hydrate orders from Supabase fss_table_order_po
+  // Hydrate orders and their split rows from the canonical Supabase tables.
   const loadSupabaseOrders = useCallback(async () => {
     if (!isSupabaseConfigured) return;
     try {
       setCloudStatus(prev => ({ ...prev, syncing: true, error: null }));
       const localOrders = Store.data?.orders || [];
       const validOrders = localOrders.filter((o: any) => o.orderNo && !o.deleted);
-
-      if (validOrders.length > 0) {
-        await SupabaseService.syncLocalOrdersToSupabase(
-          validOrders,
-          Store.data.parties || [],
-          Store.data.projects || [],
-          Store.data.departments || []
-        );
-      }
-
       await SupabaseService.syncOrderBooksFromUi(
         computeUiOrderBookRows(localOrders, Store.data.parties || [], Store.data.departments || [])
       );
-
-      const uiPoNumbers = new Set(
-        validOrders.map((order: any) =>
-          String(order.orderNo || order.order_number || order.po_number || '').trim().toLowerCase()
-        ).filter(Boolean)
-      );
-      const supabaseOrders = (await SupabaseService.loadOrdersFromSupabase()).filter((order: any) =>
-        uiPoNumbers.has(String(order.po_number || order.order_number || '').trim().toLowerCase())
-      );
-
-      if (supabaseOrders && Store.data?.orders) {
-        supabaseOrders.forEach((so: any) => {
-          const ordRecord = convertFssOrderToLocal(
+      const supabaseOrders = await SupabaseService.loadOrdersFromSupabase();
+      if (supabaseOrders && Store.data) {
+        const existingOrders = Store.data.orders || [];
+        Store.data.orders = supabaseOrders.map((so: any) =>
+          convertFssOrderToLocal(
             so,
-            Store.data.orders,
+            existingOrders,
             Store.data.parties || [],
             Store.data.projects || [],
             Store.data.departments || []
-          );
-          const ordNum = (so.po_number || so.order_number || '').trim().toLowerCase();
-          const existingIdx = Store.data.orders.findIndex(
-            (o: any) => (o.supabase_id && o.supabase_id === so.id) ||
-                        (o.orderNo && o.orderNo.trim().toLowerCase() === ordNum)
-          );
-          if (existingIdx >= 0) {
-            Store.data.orders[existingIdx] = {
-              ...Store.data.orders[existingIdx],
-              ...ordRecord,
-              id: Store.data.orders[existingIdx].id // preserve local id (e.g. ord_1)
-            };
-          } else {
-            Store.data.orders.unshift(ordRecord);
-          }
-        });
+          )
+        );
         Store.persist();
         render({ keepScroll: true });
       }
@@ -1880,10 +1939,56 @@ export const App: React.FC = () => {
       }));
     } catch (err: any) {
       console.error('Error syncing Supabase orders:', err);
+      if (Store.data) {
+        Store.data.orders = [];
+        render({ keepScroll: true });
+      }
       setCloudStatus(prev => ({
         ...prev,
         syncing: false,
-        error: err.message || 'Error connecting to fss_table_orders table'
+        error: err.message || 'Error connecting to fss_table_order_po and its detail tables'
+      }));
+    }
+  }, []);
+
+  // Hydrate proforma invoices from Supabase fss.proforma_invoices
+  const loadSupabasePIs = useCallback(async () => {
+    if (!isSupabaseConfigured) return;
+    try {
+      const supabasePis = await SupabaseService.loadProformaInvoicesFromSupabase();
+      if (supabasePis && Store.data) {
+        const existingPis = Store.data.pis || [];
+        Store.data.pis = supabasePis.map((spi: any) =>
+          convertFssPIToLocal(
+            spi,
+            existingPis,
+            Store.data.orders || [],
+            Store.data.parties || [],
+            Store.data.projects || []
+          )
+        );
+        Store.persist();
+        render({ keepScroll: true });
+      }
+
+      setCloudStatus(prev => ({
+        ...prev,
+        connected: true,
+        syncing: false,
+        piCount: (supabasePis || []).length,
+        lastSynced: new Date().toLocaleTimeString(),
+        error: null
+      }));
+    } catch (err: any) {
+      console.error('Error syncing Supabase proforma invoices:', err);
+      if (Store.data) {
+        Store.data.pis = [];
+        render({ keepScroll: true });
+      }
+      setCloudStatus(prev => ({
+        ...prev,
+        syncing: false,
+        error: err.message || 'Error connecting to proforma_invoices table'
       }));
     }
   }, []);
@@ -1946,91 +2051,18 @@ export const App: React.FC = () => {
       }
 
       if (supabaseTransactions && Store.data?.entries) {
-        const transactionIds = new Set(supabaseTransactions.map((transaction: any) => String(transaction.id)));
-        Store.data.supabaseTransactionIds = [...transactionIds];
-        Store.data.entries = Store.data.entries.filter((entry: any) => {
-          const entryId = String(entry.id || '');
-          const transactionId = String(entry.supabase_id || entryId.replace(/^e_/, ''));
-          const hasTransactionId = Boolean(entry.supabase_id || entryId.startsWith('e_') || transactionIds.has(entryId));
-          const isFormBacked = Boolean(
-            entry.supabase_tax_statutory_id ||
-            entry.supabase_other_expense_id ||
-            entry.supabase_client_payment_id ||
-            entry.supabase_other_income_id ||
-            entry.supabase_vendor_id ||
-            entry.supabase_employee_id ||
-            entry.supabase_pay_vendor_id ||
-            entry.supabase_pay_employee_id
-          );
-          if (hasTransactionId) return transactionIds.has(transactionId) || isFormBacked;
-          return isFormBacked || entry.isUserCreated;
-        });
+        const activeIds = new Set(supabaseTransactions.map((transaction: any) => String(transaction.id)));
+        const cancelledIds = new Set((cancelledTransactions || []).map((transaction: any) => String(transaction.id)));
+        Store.data.supabaseTransactionIds = [...activeIds];
+
+        // Authoritative cloud sync: Keep strictly and only transactions from Supabase fss.fss_table_transactions
+        // Discard all phantom mock/seed entries and unbacked records so UI matches Supabase 1:1
+        const cloudEntries: any[] = [];
+
+        // 1. Active transactions from fss_table_transactions
         supabaseTransactions.forEach((st: any) => {
-          // A Supabase row has a stable ID. Passing every local row here lets
-          // convertFssTransactionToLocal match an unrelated legacy row that
-          // happens to have the same date, type, amount, and description.
-          // That is especially dangerous for transfers and account-specific
-          // inflows. Hydrate by cloud identity; unsynced local rows are kept
-          // by the cleanup above and are not candidates for a cloud row.
-          const matchingCloudEntries = Store.data.entries.filter((entry: any) =>
-            String(entry.supabase_id || '') === String(st.id)
-          );
           const entryRecord = convertFssTransactionToLocal(
             st,
-            matchingCloudEntries,
-            Store.data.parties || [],
-            Store.data.projects || [],
-            Store.data.departments || [],
-            Store.data.categories || [],
-            Store.data.accounts || []
-          );
-          const normStr = (s: any) => String(s || '').trim().toLowerCase().replace(/[–—]/g, '-').replace(/\s+/g, ' ');
-          const sameTransferAccounts = (candidate: any) => {
-            if (String(st.transaction_type || '').toLowerCase() !== 'transfer') return true;
-            return String(candidate.accountId || '') === String(entryRecord.accountId || '') &&
-              String(candidate.toAccountId || '') === String(entryRecord.toAccountId || '');
-          };
-          const existingIdx = Store.data.entries.findIndex(
-            (e: any) => (e.supabase_id && e.supabase_id === st.id) ||
-                        (e.id === st.id || e.id === `e_${st.id}`) ||
-                        (st.reference_number && e.refNo && normStr(e.refNo) === normStr(st.reference_number)) ||
-                        (e.date === st.transaction_date &&
-                         String(e.type || '').toLowerCase() === String(st.transaction_type || '').toLowerCase() &&
-                         sameTransferAccounts(e) &&
-                         Math.abs((Number(e.taxable) || Number(e.amount) || 0) - (Number(st.taxable_amount) || Number(st.net_cash) || 0)) < 1 &&
-                         Boolean(normStr(e.description) && normStr(st.description) &&
-                         (normStr(e.description) === normStr(st.description) || normStr(e.description).includes(normStr(st.description)) || normStr(st.description).includes(normStr(e.description)))))
-          );
-          if (existingIdx >= 0) {
-            Store.data.entries[existingIdx] = {
-              ...Store.data.entries[existingIdx],
-              ...entryRecord,
-              id: Store.data.entries[existingIdx].id,
-              supabase_id: st.id
-            };
-          } else {
-            Store.data.entries.unshift(entryRecord);
-          }
-        });
-
-        // Cancelled transactions are the cloud-backed source for Trash. If the
-        // local tombstone is missing (for example after clearing browser data),
-        // rebuild it from the cancelled Supabase row instead of dropping it.
-        for (const cancelledTransaction of cancelledTransactions || []) {
-          const transactionId = String(cancelledTransaction.id || '');
-          const existingDeletedEntry = Store.data.entries.find((entry: any) =>
-            String(entry.supabase_id || '') === transactionId ||
-            String(entry.id || '') === transactionId ||
-            String(entry.id || '') === `e_${transactionId}`
-          );
-          if (existingDeletedEntry) {
-            existingDeletedEntry.deleted = true;
-            existingDeletedEntry.deletedAt = existingDeletedEntry.deletedAt || cancelledTransaction.updated_at || new Date().toISOString();
-            existingDeletedEntry.deletedBy = existingDeletedEntry.deletedBy || cancelledTransaction.deleted_by || null;
-            continue;
-          }
-          const deletedEntry = convertFssTransactionToLocal(
-            cancelledTransaction,
             Store.data.entries,
             Store.data.parties || [],
             Store.data.projects || [],
@@ -2038,267 +2070,36 @@ export const App: React.FC = () => {
             Store.data.categories || [],
             Store.data.accounts || []
           );
-          Store.data.entries.push({
-            ...deletedEntry,
-            supabase_id: cancelledTransaction.id,
-            deleted: true,
-            deletedAt: cancelledTransaction.updated_at || new Date().toISOString(),
-            deletedBy: cancelledTransaction.deleted_by || null
+          cloudEntries.push({
+            ...entryRecord,
+            supabase_id: st.id,
+            id: entryRecord.id || st.id,
+            deleted: false
           });
-        }
-
-        // The dedicated Tax & Statutory table is the source for tax-payment form rows.
-        // Hydrate those rows into the existing entry model so the current UI remains unchanged.
-        if (typeof (window as any).__supabaseLoadTaxStatutoryEntries === 'function') {
-          const taxRows = await (window as any).__supabaseLoadTaxStatutoryEntries();
-          const taxIds = new Set((taxRows || []).map((row: any) => String(row.id)));
-          Store.data.entries = Store.data.entries.filter((e: any) =>
-            !e.supabase_tax_statutory_id || taxIds.has(String(e.supabase_tax_statutory_id))
-          );
-          const taxCategoryId = (type: string) => {
-            const wanted = type === 'GST' ? 'cat_gstpay'
-              : type === 'TDS' ? 'cat_tdsdep'
-                : type === 'Professional tax' ? 'cat_ptax' : 'cat_advtax';
-            return Store.data?.categories?.some((c: any) => c.id === wanted)
-              ? wanted
-              : Store.data?.categories?.find((c: any) => c.type === 'outflow' && /tax|gst|tds/i.test(c.name))?.id || wanted;
-          };
-          for (const row of taxRows || []) {
-            const party = Store.data.parties.find((p: any) => String(p.name || '').trim().toLowerCase() === String(row.party || '').trim().toLowerCase());
-            const department = Store.data.departments.find((d: any) => String(d.name || '').trim().toLowerCase() === String(row.department || '').trim().toLowerCase());
-            const account = Store.data.accounts.find((a: any) => String(a.name || '').trim().toLowerCase() === String(row.paid_from || '').trim().toLowerCase());
-            const entryRecord: any = {
-              id: `tax_${row.id}`,
-              type: 'outflow',
-              date: row.payment_date,
-              categoryId: taxCategoryId(row.paying_type),
-              departmentId: department?.id || '',
-              partyKind: 'other',
-              partyId: party?.id || (row.paying_type === 'GST' ? 'ot_gst' : 'ot_it'),
-              projectId: '',
-              description: row.description || '',
-              refNo: row.challan_no || '',
-              taxable: Number(row.amount_paid) || 0,
-              gstType: 'none',
-              gstRate: 0,
-              gstAmount: 0,
-              itc: false,
-              tdsRate: 0,
-              tdsAmount: 0,
-              amount: Number(row.amount_paid) || 0,
-              paymentMode: row.payment_mode || '',
-              accountId: account?.id || '',
-              txnRef: row.utr_cheque_ref || '',
-              notes: row.notes || '',
-              attachments: formAttachmentsFromValue(row.attachment_url, 'tax_saturatory', `tax_attachment_${row.id}`),
-              taxPeriod: row.tax_month ? String(row.tax_month).slice(0, 7) : undefined,
-              supabase_tax_statutory_id: row.id,
-              deleted: false,
-              createdAt: row.created_at || new Date().toISOString(),
-              updatedAt: row.updated_at || row.created_at || new Date().toISOString()
-            };
-            const existingIdx = Store.data.entries.findIndex((e: any) =>
-              e.supabase_tax_statutory_id === row.id ||
-              (e.type === 'outflow' && ['cat_gstpay', 'cat_tdsdep', 'cat_ptax', 'cat_advtax'].includes(e.categoryId) && e.date === entryRecord.date && e.refNo === entryRecord.refNo && e.categoryId === entryRecord.categoryId)
-            );
-            if (existingIdx >= 0) {
-              Store.data.entries[existingIdx] = { ...Store.data.entries[existingIdx], ...entryRecord, id: Store.data.entries[existingIdx].id };
-            } else {
-              Store.data.entries.unshift(entryRecord);
-            }
-          }
-        }
-        if (typeof (window as any).__supabaseLoadPayEmployeeEntries === 'function') {
-          const employeeRows = await (window as any).__supabaseLoadPayEmployeeEntries();
-          const employeeIds = new Set((employeeRows || []).map((row: any) => String(row.id)));
-          Store.data.entries = Store.data.entries.filter((entry: any) =>
-            !entry.supabase_pay_employee_id || employeeIds.has(String(entry.supabase_pay_employee_id))
-          );
-          const normalize = (value: any) => String(value || '').trim().toLowerCase().replace(/[–—]/g, '-').replace(/\s+/g, ' ');
-          for (const row of employeeRows || []) {
-            const employeeName = normalize(row.employee_name);
-            const accountName = normalize(row.paid_from);
-            const reference = normalize(row.reference_no || row.utr_cheque_ref);
-            const amount = Math.abs(Number(row.amount) || 0);
-            const matchingEntries = Store.data.entries.filter((entry: any) => {
-              if (entry.type !== 'outflow' || String(entry.date || '').slice(0, 10) !== String(row.payment_date || '').slice(0, 10)) return false;
-              const entryParty = normalize(entry.partyName || api.get('parties', entry.partyId)?.name);
-              const entryAccount = normalize(entry.accountName || api.get('accounts', entry.accountId)?.name);
-              if (entryParty !== employeeName || (accountName && entryAccount !== accountName)) return false;
-              if (reference && normalize(entry.refNo || entry.txnRef) !== reference) return false;
-              return Math.abs(Math.abs(Number(entry.amount) || 0) - amount) < 0.01;
-            });
-            const entry = Store.data.entries.find((candidate: any) =>
-              String(candidate.supabase_pay_employee_id || '') === String(row.id)
-            ) || (matchingEntries.length === 1 ? matchingEntries[0] : null);
-            if (!entry) continue;
-            entry.supabase_pay_employee_id = row.id;
-            entry.attachments = formAttachmentsFromValue(
-              row.attachment_url,
-              'pay an employee attachment',
-              `employee_attachment_${row.id}`
-            );
-          }
-        }
-        if (typeof (window as any).__supabaseLoadOtherExpenseEntries === 'function') {
-          const rows = await (window as any).__supabaseLoadOtherExpenseEntries();
-          const ids = new Set((rows || []).map((row: any) => String(row.id)));
-          Store.data.entries = Store.data.entries.filter((e: any) => !e.supabase_other_expense_id || ids.has(String(e.supabase_other_expense_id)));
-          for (const row of rows || []) {
-            const category = Store.data.categories.find((c: any) => String(c.name || '').trim().toLowerCase() === String(row.expense_category || '').trim().toLowerCase());
-            const party = Store.data.parties.find((p: any) => String(p.name || '').trim().toLowerCase() === String(row.paid_to || '').trim().toLowerCase());
-            const department = Store.data.departments.find((d: any) => String(d.name || '').trim().toLowerCase() === String(row.department || '').trim().toLowerCase());
-            const project = Store.data.projects.find((p: any) => String(p.name || '').trim().toLowerCase() === String(row.project || '').trim().toLowerCase());
-            const account = Store.data.accounts.find((a: any) => String(a.name || '').trim().toLowerCase() === String(row.paid_from || '').trim().toLowerCase());
-            const entryRecord: any = {
-              id: `other_${row.id}`, type: 'outflow', date: row.payment_date,
-              categoryId: category?.id || '', departmentId: department?.id || '', partyKind: party?.kind || 'other', partyId: party?.id || '', projectId: project?.id || '',
-              description: row.description || '', refNo: row.reference_no || '', taxable: Number(row.amount_before_gst) || 0,
-              gstType: row.gst_type || 'none', gstRate: Number(row.gst_rate) || 0, gstAmount: Number(row.gst_amount) || 0,
-              itc: row.input_gst_claimable !== false, tdsRate: 0, tdsAmount: Number(row.tds_amount) || 0, amount: Number(row.net_cash_paid) || 0,
-              paymentMode: row.payment_mode || '', accountId: account?.id || '', txnRef: row.utr_cheque_ref || '', notes: row.notes || '',
-              attachments: formAttachmentsFromValue(row.attachment_url, 'other_expense', `expense_attachment_${row.id}`),
-              supabase_other_expense_id: row.id, deleted: false, createdAt: row.created_at || new Date().toISOString(), updatedAt: row.updated_at || row.created_at || new Date().toISOString()
-            };
-            const existingIdx = Store.data.entries.findIndex((e: any) => e.supabase_other_expense_id === row.id || (e.type === 'outflow' && e.categoryId === entryRecord.categoryId && e.date === entryRecord.date && e.refNo === entryRecord.refNo && !e.supabase_tax_statutory_id));
-            if (existingIdx >= 0) Store.data.entries[existingIdx] = { ...Store.data.entries[existingIdx], ...entryRecord, id: Store.data.entries[existingIdx].id };
-            else Store.data.entries.unshift(entryRecord);
-          }
-        }
-        if (typeof (window as any).__supabaseLoadClientPaymentEntries === 'function') {
-          const rows = await (window as any).__supabaseLoadClientPaymentEntries();
-          const ids = new Set((rows || []).map((row: any) => String(row.id)));
-          Store.data.entries = Store.data.entries.filter((e: any) => !e.supabase_client_payment_id || ids.has(String(e.supabase_client_payment_id)));
-          for (const row of rows || []) {
-            const client = Store.data.parties.find((p: any) => String(p.name || '').trim().toLowerCase() === String(row.client_name || '').trim().toLowerCase());
-            const category = Store.data.categories.find((c: any) => String(c.name || '').trim().toLowerCase() === String(row.category || '').trim().toLowerCase());
-            const department = Store.data.departments.find((d: any) => String(d.name || '').trim().toLowerCase() === String(row.department || '').trim().toLowerCase());
-            const project = Store.data.projects.find((p: any) => String(p.name || '').trim().toLowerCase() === String(row.project || '').trim().toLowerCase());
-            const account = Store.data.accounts.find((a: any) => String(a.name || '').trim().toLowerCase() === String(row.received_into || '').trim().toLowerCase());
-            const entryRecord: any = {
-              id: `client_${row.id}`, type: 'inflow', date: row.payment_date,
-              categoryId: category?.id || '', departmentId: department?.id || '', partyKind: 'client', partyId: client?.id || '', projectId: project?.id || '',
-              description: row.description || '', refNo: '', taxable: Number(row.amount_before_gst) || 0,
-              gstType: row.gst_type || 'none', gstRate: Number(row.gst_rate) || 0, gstAmount: Number(row.gst_amount) || 0, itc: false,
-              tdsRate: Number(row.tds_rate) || 0, tdsAmount: Number(row.tds_amount) || 0, amount: Number(row.net_cash_received) || 0,
-              paymentMode: row.payment_mode || '', accountId: account?.id || '', txnRef: row.utr_cheque_ref || '', notes: row.notes || '',
-              attachments: formAttachmentsFromValue(row.attachment_url, 'client_payment', `client_attachment_${row.id}`),
-              supabase_client_payment_id: row.id, deleted: false, createdAt: row.created_at || new Date().toISOString(), updatedAt: row.updated_at || row.created_at || new Date().toISOString()
-            };
-            const existingIdx = Store.data.entries.findIndex((e: any) => e.supabase_client_payment_id === row.id || (e.type === 'inflow' && e.partyId === entryRecord.partyId && e.date === entryRecord.date && e.txnRef === entryRecord.txnRef && !e.supabase_other_expense_id));
-            if (existingIdx >= 0) Store.data.entries[existingIdx] = { ...Store.data.entries[existingIdx], ...entryRecord, id: Store.data.entries[existingIdx].id };
-            else Store.data.entries.unshift(entryRecord);
-          }
-        }
-        if (typeof (window as any).__supabaseLoadOtherIncomeEntries === 'function') {
-          const rows = await (window as any).__supabaseLoadOtherIncomeEntries();
-          const ids = new Set((rows || []).map((row: any) => String(row.id)));
-          Store.data.entries = Store.data.entries.filter((e: any) => !e.supabase_other_income_id || ids.has(String(e.supabase_other_income_id)));
-          for (const row of rows || []) {
-            const category = Store.data.categories.find((c: any) => String(c.name || '').trim().toLowerCase() === String(row.category || '').trim().toLowerCase());
-            const party = Store.data.parties.find((p: any) => String(p.name || '').trim().toLowerCase() === String(row.received_from || '').trim().toLowerCase());
-            const department = Store.data.departments.find((d: any) => String(d.name || '').trim().toLowerCase() === String(row.department || '').trim().toLowerCase());
-            const project = Store.data.projects.find((p: any) => String(p.name || '').trim().toLowerCase() === String(row.project || '').trim().toLowerCase());
-            const account = Store.data.accounts.find((a: any) => String(a.name || '').trim().toLowerCase() === String(row.received_into || '').trim().toLowerCase());
-            let gstDetails: any = {};
-            try { gstDetails = row.gst_details ? JSON.parse(row.gst_details) : {}; } catch { gstDetails = {}; }
-            const attachmentPaths = Array.isArray(row.attachment_paths) ? row.attachment_paths : [];
-            const otherIncomeAttachments = formAttachmentsFromValue(attachmentPaths, 'other_income', `other_income_attachment_${row.id}`);
-            const entryRecord: any = {
-              id: `other_income_${row.id}`, type: 'inflow', date: row.payment_date,
-              categoryId: category?.id || '', departmentId: department?.id || '', partyKind: party?.kind || 'other', partyId: party?.id || '', projectId: project?.id || '',
-              description: row.description || '', refNo: row.reference_no || '', taxable: Number(row.amount) || 0,
-              gstType: gstDetails.type || 'none', gstRate: Number(gstDetails.rate) || 0, gstAmount: Number(gstDetails.amount) || 0, itc: false,
-              tdsRate: Number(row.tds_percent) || 0, tdsAmount: Number(row.tds_amount) || 0, amount: Number(row.net_cash_received) || 0,
-              paymentMode: row.payment_mode || '', accountId: account?.id || '', txnRef: row.utr_reference || '', notes: row.notes || '',
-              attachments: otherIncomeAttachments,
-              otherIncomeAttachmentPaths: attachmentPaths, departmentAuto: row.department_auto !== false, financialYear: row.financial_year || '', supabase_other_income_id: row.id,
-              deleted: false, createdAt: row.created_at || new Date().toISOString(), updatedAt: row.updated_at || row.created_at || new Date().toISOString()
-            };
-            const existingIdx = Store.data.entries.findIndex((e: any) => e.supabase_other_income_id === row.id || (e.type === 'inflow' && e.categoryId === entryRecord.categoryId && e.date === entryRecord.date && e.refNo === entryRecord.refNo && !e.supabase_client_payment_id));
-            if (existingIdx >= 0) Store.data.entries[existingIdx] = { ...Store.data.entries[existingIdx], ...entryRecord, id: Store.data.entries[existingIdx].id };
-            else Store.data.entries.unshift(entryRecord);
-          }
-        }
-        if (typeof (window as any).__supabaseLoadPayVendorEntries === 'function') {
-          try {
-            const rows = await (window as any).__supabaseLoadPayVendorEntries();
-            const normalize = (value: any) => String(value || '').trim().toLowerCase().replace(/[–—]/g, '-').replace(/\s+/g, ' ');
-            for (const row of rows || []) {
-              const vendorName = normalize(row.vendor_name);
-              const accountName = normalize(row.paid_from);
-              const reference = normalize(row.bill_number || row.utr_cheque_reference);
-              const amount = Math.abs(Number(row.amount_paid ?? row.net_cash_paid) || 0);
-              const matches = Store.data.entries.filter((entry: any) => {
-                if (entry.type !== 'outflow' || String(entry.date || '').slice(0, 10) !== String(row.payment_date || '').slice(0, 10)) return false;
-                const entryVendor = normalize(entry.partyName || api.get('parties', entry.partyId)?.name);
-                const entryAccount = normalize(entry.accountName || api.get('accounts', entry.accountId)?.name);
-                if (entryVendor !== vendorName || (accountName && entryAccount !== accountName)) return false;
-                if (reference && normalize(entry.refNo || entry.txnRef) !== reference) return false;
-                return Math.abs(Math.abs(Number(entry.amount) || 0) - amount) < 0.01;
-              });
-              const entry = Store.data.entries.find((candidate: any) => String(candidate.supabase_pay_vendor_id || '') === String(row.id))
-                || (matches.length === 1 ? matches[0] : null);
-              if (!entry) continue;
-              entry.supabase_pay_vendor_id = row.id;
-              entry.attachments = formAttachmentsFromValue(
-                row.attachments,
-                'pay a vendor attachment',
-                `vendor_attachment_${row.id}`
-              );
-            }
-          } catch (attachmentLoadError: any) {
-            console.warn('Could not load Pay a Vendor attachment metadata:', attachmentLoadError);
-            payVendorAttachmentLoadError = attachmentLoadError?.message || 'Could not load Pay a Vendor attachments from Supabase.';
-          }
-        }
-        for (const deletedEntry of deletedEntrySnapshots) {
-          const currentEntry = Store.data.entries.find((entry: any) =>
-            String(entry.id) === String(deletedEntry.id) ||
-            (deletedEntry.supabase_id && String(entry.supabase_id || '') === String(deletedEntry.supabase_id)) ||
-            Object.keys(deletedEntry).some(key =>
-              key.startsWith('supabase_') &&
-              deletedEntry[key] &&
-              String(entry[key] || '') === String(deletedEntry[key])
-            )
-          );
-          if (currentEntry) {
-            Object.assign(currentEntry, {
-              deleted: true,
-              deletedBy: deletedEntry.deletedBy,
-              deletedAt: deletedEntry.deletedAt
-            });
-          } else {
-            Store.data.entries.push(deletedEntry);
-          }
-        }
-        const cancelledIds = new Set(cancelledTransactions.map((transaction: any) => String(transaction.id)));
-        const activeIds = new Set(supabaseTransactions.map((transaction: any) => String(transaction.id)));
-        const normalize = (value: any) => String(value || '').trim().toLowerCase().replace(/[–—]/g, '-').replace(/\s+/g, ' ');
-        Store.data.entries = Store.data.entries.filter((entry: any) => {
-          const entryId = String(entry.supabase_id || String(entry.id || '').replace(/^e_/, ''));
-          if (cancelledIds.has(entryId) || activeIds.has(entryId)) {
-            return cancelledIds.has(entryId) ? Boolean(entry.deleted) : true;
-          }
-          const entryDate = String(entry.date || '').slice(0, 10);
-          const entryType = String(entry.type || '').toLowerCase();
-          const entryCategory = normalize(api.get('categories', entry.categoryId)?.name || entry.categoryName || entry.category);
-          const entryParty = normalize(entry.partyName || api.get('parties', entry.partyId)?.name);
-          const entryAccount = normalize(entry.accountName || api.get('accounts', entry.accountId)?.name);
-          const entryProject = api.get('projects', entry.projectId);
-          const entryProjectCode = normalize(entry.projectCode || entryProject?.code);
-          const entryTaxable = Number(entry.taxable ?? entry.amount);
-          return !cancelledTransactions.some((transaction: any) => {
-            if (String(transaction.transaction_date || '').slice(0, 10) !== entryDate) return false;
-            if (String(transaction.transaction_type || '').toLowerCase() !== entryType) return false;
-            if (normalize(transaction.party_name) !== entryParty || !entryParty) return false;
-            if (normalize(transaction.account_name) !== entryAccount || !entryAccount) return false;
-            if (!Number.isFinite(entryTaxable) || Math.abs(Number(transaction.taxable_amount) - entryTaxable) >= 0.01) return false;
-            if (entryCategory && normalize(transaction.category) !== entryCategory) return false;
-            if (entryProjectCode && normalize(transaction.project_code) !== entryProjectCode) return false;
-            return Boolean(entryCategory || entryProjectCode);
-          }) || Boolean(entry.deleted);
         });
+
+        // 2. Cancelled transactions from fss_table_transactions for Trash
+        (cancelledTransactions || []).forEach((ct: any) => {
+          const deletedEntry = convertFssTransactionToLocal(
+            ct,
+            Store.data.entries,
+            Store.data.parties || [],
+            Store.data.projects || [],
+            Store.data.departments || [],
+            Store.data.categories || [],
+            Store.data.accounts || []
+          );
+          cloudEntries.push({
+            ...deletedEntry,
+            supabase_id: ct.id,
+            id: deletedEntry.id || ct.id,
+            deleted: true,
+            deletedAt: ct.updated_at || new Date().toISOString(),
+            deletedBy: ct.deleted_by || null
+          });
+        });
+
+        Store.data.entries = cloudEntries;
         refreshCashflowEntriesFromStore();
         const wasHydratingSupabase = isHydratingSupabase.current;
         isHydratingSupabase.current = true;
@@ -2321,6 +2122,14 @@ export const App: React.FC = () => {
       }));
     } catch (err: any) {
       console.error('Error syncing Supabase transactions:', err);
+      if (Store.data) {
+        Store.data.entries = [];
+        Store.data.cashflowEntries = [];
+        Store.data.supabaseTransactionIds = [];
+        Store.data.authoritativeAccountTransactions = [];
+        refreshCashflowEntriesFromStore();
+        render({ keepScroll: true });
+      }
       setCloudStatus(prev => ({
         ...prev,
         syncing: false,
@@ -2470,7 +2279,7 @@ export const App: React.FC = () => {
           finalCapexRows = syncRes.capex;
         }
       }
-      const allCapexNull = finalCapexRows.length > 0 && finalCapexRows.every((r: any) => ['jan_26','feb_26','mar_26','apr_26','may_26','jun_26','jul_26','aug_26','sep_26','oct_26','nov_26','dec_26'].every((m: string) => r[m] == null));
+      const allCapexNull = finalCapexRows.length > 0 && finalCapexRows.every((r: any) => ['jan_26', 'feb_26', 'mar_26', 'apr_26', 'may_26', 'jun_26', 'jul_26', 'aug_26', 'sep_26', 'oct_26', 'nov_26', 'dec_26'].every((m: string) => r[m] == null));
       if (!opts.skipAutoSeed && (finalCapexRows.length === 0 || allCapexNull) && Store.data?.entries) {
         const computedCapex = computeCashflowOutflowCapexRows(Store.data.entries, currentFy);
         if (computedCapex) {
@@ -2478,7 +2287,7 @@ export const App: React.FC = () => {
           finalCapexRows = syncRes.capex;
         }
       }
-      const allFinancingOwnerNull = finalFinancingAndOwnerRows.length > 0 && finalFinancingAndOwnerRows.every((r: any) => ['jan_26','feb_26','mar_26','apr_26','may_26','jun_26','jul_26','aug_26','sep_26','oct_26','nov_26','dec_26'].every((m: string) => r[m] == null));
+      const allFinancingOwnerNull = finalFinancingAndOwnerRows.length > 0 && finalFinancingAndOwnerRows.every((r: any) => ['jan_26', 'feb_26', 'mar_26', 'apr_26', 'may_26', 'jun_26', 'jul_26', 'aug_26', 'sep_26', 'oct_26', 'nov_26', 'dec_26'].every((m: string) => r[m] == null));
       if (!opts.skipAutoSeed && (finalFinancingAndOwnerRows.length === 0 || allFinancingOwnerNull) && Store.data?.entries) {
         const computedFinancingAndOwner = computeCashflowOutflowFinancingAndOwnerRows(Store.data.entries, currentFy);
         if (computedFinancingAndOwner) {
@@ -2486,7 +2295,7 @@ export const App: React.FC = () => {
           finalFinancingAndOwnerRows = syncRes.financingAndOwner;
         }
       }
-      const allOfficeFixedNull = finalOfficeFixedRows.length > 0 && finalOfficeFixedRows.every((r: any) => ['jan26','feb26','mar26','apr26','may26','jun26','july26','aug26','sept26','oct26','nov26','dec26'].every((m: string) => r[m] == null));
+      const allOfficeFixedNull = finalOfficeFixedRows.length > 0 && finalOfficeFixedRows.every((r: any) => ['jan26', 'feb26', 'mar26', 'apr26', 'may26', 'jun26', 'july26', 'aug26', 'sept26', 'oct26', 'nov26', 'dec26'].every((m: string) => r[m] == null));
       if (!opts.skipAutoSeed && (finalOfficeFixedRows.length === 0 || allOfficeFixedNull) && Store.data?.entries) {
         const computedOfficeFixed = computeCashflowOutflowOfficeFixedRows(Store.data.entries, currentFy);
         if (computedOfficeFixed) {
@@ -2494,7 +2303,7 @@ export const App: React.FC = () => {
           finalOfficeFixedRows = syncRes.officeFixed;
         }
       }
-      const allOfficeVariableNull = finalOfficeVariableRows.length > 0 && finalOfficeVariableRows.every((r: any) => ['jan26','feb26','mar26','apr26','may26','jun26','july26','aug26','sept26','oct26','nov26','dec26'].every((m: string) => r[m] == null));
+      const allOfficeVariableNull = finalOfficeVariableRows.length > 0 && finalOfficeVariableRows.every((r: any) => ['jan26', 'feb26', 'mar26', 'apr26', 'may26', 'jun26', 'july26', 'aug26', 'sept26', 'oct26', 'nov26', 'dec26'].every((m: string) => r[m] == null));
       if (!opts.skipAutoSeed && (finalOfficeVariableRows.length === 0 || allOfficeVariableNull) && Store.data?.entries) {
         const computedOfficeVariable = computeCashflowOutflowOfficeVariableRows(Store.data.entries, currentFy);
         if (computedOfficeVariable) {
@@ -2503,7 +2312,7 @@ export const App: React.FC = () => {
         }
       }
       const allTravelNull = finalTravelRows.length > 0 && finalTravelRows.every((r: any) =>
-        ['jan26','feb26','mar26','apr26','may26','jun26','july26','aug26','sept26','oct26','nov26','dec26']
+        ['jan26', 'feb26', 'mar26', 'apr26', 'may26', 'jun26', 'july26', 'aug26', 'sept26', 'oct26', 'nov26', 'dec26']
           .every((m: string) => r[m] == null || Number(r[m]) === 0)
       );
       if (!opts?.skipAutoSeed && (finalTravelRows.length === 0 || allTravelNull) && Store.data?.entries) {
@@ -2587,7 +2396,7 @@ export const App: React.FC = () => {
           localStorage.setItem(travelUiSyncKey, '1');
         }
       }
-      const allProfessionalAdminNull = finalProfessionalAdminRows.length > 0 && finalProfessionalAdminRows.every((r: any) => ['jan26','feb26','mar26','apr26','may26','jun26','july26','aug26','sept26','oct26','nov26','dec26'].every((m: string) => r[m] == null));
+      const allProfessionalAdminNull = finalProfessionalAdminRows.length > 0 && finalProfessionalAdminRows.every((r: any) => ['jan26', 'feb26', 'mar26', 'apr26', 'may26', 'jun26', 'july26', 'aug26', 'sept26', 'oct26', 'nov26', 'dec26'].every((m: string) => r[m] == null));
       const professionalAdminUiSyncKey = 'fss-professional-admin-ui-values-synced-v2';
       const needsProfessionalAdminSeed = !opts?.skipAutoSeed &&
         localStorage.getItem(professionalAdminUiSyncKey) !== '1' &&
@@ -2651,7 +2460,7 @@ export const App: React.FC = () => {
         finalProfessionalAdminRows = syncRes.professionalAdmin;
         localStorage.setItem(professionalAdminUiSyncKey, '1');
       }
-      const allTaxStatutoryNull = finalTaxStatutoryRows.length > 0 && finalTaxStatutoryRows.every((r: any) => ['jan_26','feb_26','mar_26','apr_26','may_26','jun_26','jul_26','aug_26','sep_26','oct_26','nov_26','dec_26'].every((m: string) => r[m] == null));
+      const allTaxStatutoryNull = finalTaxStatutoryRows.length > 0 && finalTaxStatutoryRows.every((r: any) => ['jan_26', 'feb_26', 'mar_26', 'apr_26', 'may_26', 'jun_26', 'jul_26', 'aug_26', 'sep_26', 'oct_26', 'nov_26', 'dec_26'].every((m: string) => r[m] == null));
       const needsTaxStatutorySeed = !opts?.skipAutoSeed && (finalTaxStatutoryRows.length === 0 || allTaxStatutoryNull);
       if (needsTaxStatutorySeed && Store.data?.entries) {
         const computedTaxStatutory = computeCashflowOutflowTaxStatutoryRows(Store.data.entries, currentFy);
@@ -2798,14 +2607,15 @@ export const App: React.FC = () => {
         loadSupabaseProjects(),
         loadSupabaseBankAccounts(),
         loadSupabaseCategories(),
-        loadSupabaseOrders(),
         loadSupabaseTransactions()
       ]);
+      await loadSupabaseOrders();
+      await loadSupabasePIs();
       await loadSupabaseCashflowTables();
     } finally {
       isHydratingSupabase.current = wasHydratingSupabase;
     }
-  }, [loadSupabaseClients, loadSupabaseVendors, loadSupabaseEmployees, loadSupabaseOtherParties, loadSupabaseProjects, loadSupabaseDepartments, loadSupabaseBankAccounts, loadSupabaseCategories, loadSupabaseOrders, loadSupabaseTransactions, loadSupabaseCashflowTables, syncCashOutflowSummary]);
+  }, [loadSupabaseClients, loadSupabaseVendors, loadSupabaseEmployees, loadSupabaseOtherParties, loadSupabaseProjects, loadSupabaseDepartments, loadSupabaseBankAccounts, loadSupabaseCategories, loadSupabaseOrders, loadSupabasePIs, loadSupabaseTransactions, loadSupabaseCashflowTables, syncCashOutflowSummary]);
 
   // Initialize Core Application and Supabase
   useEffect(() => {
@@ -2952,7 +2762,7 @@ export const App: React.FC = () => {
           lastSynced: new Date().toLocaleTimeString(),
           error: null
         }));
-        await refreshSupabaseAuditLogs();
+        void refreshSupabaseAuditLogs();
         return row;
       };
       (window as any).__fssQueryTransactions = (filters: any) => SupabaseService.queryFssTransactions(filters);
@@ -2975,37 +2785,6 @@ export const App: React.FC = () => {
       };
       (window as any).__computeByAccountCreditedDebitedRows = computeByAccountCreditedDebitedRows;
 
-      const syncUiTransactionsToSupabase = async (opts?: { force?: boolean }) => {
-        if (!isSupabaseConfigured) {
-          (window as any).IuovaCore?.toast?.('Supabase is not configured', 'bad');
-          return { success: false, total: 0, inserted: 0 };
-        }
-        const entries = Store.data?.entries || [];
-        const valid = entries.filter((e: any) => e.date && !e.deleted && e.type !== 'transfer');
-        (window as any).IuovaCore?.toast?.(`Storing ${valid.length} transactions into Supabase fss_transactions...`);
-
-        const res = await SupabaseService.syncUiTransactionsToFssTransactions(entries, {
-          force: opts?.force ?? true,
-          onProgress: (msg) => {
-            console.log(msg);
-          }
-        });
-
-        if (res.success) {
-          (window as any).IuovaCore?.toast?.(`✓ Successfully stored ${res.inserted || valid.length} transactions in Supabase table fss_transactions!`, 'good');
-          setCloudStatus(prev => ({
-            ...prev,
-            connected: true,
-            transactionCount: Math.max(prev.transactionCount || 0, res.inserted || valid.length),
-            lastSynced: new Date().toLocaleTimeString()
-          }));
-        } else {
-          (window as any).IuovaCore?.toast?.(`Failed to store transactions: ${res.error || 'Unknown error'}`, 'bad');
-        }
-        return res;
-      };
-      (window as any).syncUiTransactionsToSupabase = syncUiTransactionsToSupabase;
-      (window as any).__syncUiTransactionsToSupabase = syncUiTransactionsToSupabase;
       if (S.page === 'ledger') {
         void (window as any).IuovaCore?.refreshLedgerFromSupabase?.();
       }
@@ -3016,6 +2795,12 @@ export const App: React.FC = () => {
       (window as any).__supabaseDeletePayVendorAttachments = (paths: string[]) => SupabaseService.deletePayVendorAttachments(paths);
       (window as any).__supabaseUploadFormAttachments = (bucket: any, files: File[]) => SupabaseService.uploadFormAttachments(bucket, files);
       (window as any).__supabaseDeleteFormAttachments = (bucket: any, paths: string[]) => SupabaseService.deleteFormAttachments(bucket, paths);
+      (window as any).__supabaseUploadSalesAttachments = (bucket: any, files: File[]) => isSupabaseConfigured
+        ? SupabaseService.uploadFormAttachments(bucket, files)
+        : null;
+      (window as any).__supabaseDeleteSalesAttachments = (bucket: any, paths: string[]) => isSupabaseConfigured
+        ? SupabaseService.deleteFormAttachments(bucket, paths)
+        : Promise.resolve();
 
       (window as any).__supabaseSavePayEmployeeEntry = async (entry: any, rowId?: string) => {
         if (!isSupabaseConfigured) throw new Error('Supabase is not configured; employee payment was not saved to the cloud.');
@@ -3034,6 +2819,7 @@ export const App: React.FC = () => {
         return row;
       };
       (window as any).__supabaseLoadPayEmployeeEntries = () => SupabaseService.loadPayEmployeeEntries();
+      (window as any).__supabaseDeletePayEmployeeEntry = (id: string) => SupabaseService.deletePayEmployeeEntry(id);
       (window as any).__supabaseSaveTaxStatutoryEntry = async (entry: any, rowId?: string) => {
         if (!isSupabaseConfigured) throw new Error('Supabase is not configured; tax payment was not saved to the cloud.');
         const row = await SupabaseService.saveTaxStatutoryEntry(entry, rowId);
@@ -3260,7 +3046,7 @@ export const App: React.FC = () => {
       };
 
       (window as any).__supabaseDeleteBankAccount = async (accountIdOrName: string | number) => {
-        if (!isSupabaseConfigured) return false;
+        if (!isSupabaseConfigured) return true;
         const ok = await SupabaseService.deleteBankAccount(accountIdOrName);
         if (ok) {
           setCloudStatus(prev => ({
@@ -3308,12 +3094,14 @@ export const App: React.FC = () => {
           console.warn('Supabase is not configured yet in .env; saving in local offline mode.');
           return null;
         }
+        const isNewOrder = !orderData.supabase_id;
         const res = await SupabaseService.saveOrder(
           orderData,
           Store.data?.parties || [],
           Store.data?.projects || [],
           Store.data?.departments || []
         );
+        if (!res?.id) throw new Error('Supabase did not return the saved order.');
         if (res) {
           await SupabaseService.syncOrderBooksFromUi(
             computeUiOrderBookRows(
@@ -3324,7 +3112,7 @@ export const App: React.FC = () => {
           );
           setCloudStatus(prev => ({
             ...prev,
-            orderCount: (prev.orderCount || 0) + 1,
+            orderCount: Math.max(0, prev.orderCount || 0) + (isNewOrder ? 1 : 0),
             lastSynced: new Date().toLocaleTimeString()
           }));
         }
@@ -3332,8 +3120,9 @@ export const App: React.FC = () => {
       };
 
       (window as any).__supabaseDeleteOrder = async (orderIdOrNo: string | number) => {
-        if (!isSupabaseConfigured) return false;
+        if (!isSupabaseConfigured) throw new Error('Supabase is not configured; the order was not deleted.');
         const ok = await SupabaseService.deleteOrder(orderIdOrNo);
+        if (!ok) throw new Error('Supabase did not confirm deletion of the order.');
         if (ok) {
           await SupabaseService.syncOrderBooksFromUi(
             computeUiOrderBookRows(
@@ -3351,6 +3140,66 @@ export const App: React.FC = () => {
         return ok;
       };
 
+      // 10b. Register global Supabase proforma invoice saver for the core UI form
+      (window as any).__supabaseSavePI = async (piData: any) => {
+        if (!isSupabaseConfigured) {
+          console.warn('Supabase is not configured yet in .env; saving in local offline mode.');
+          return null;
+        }
+        const isNewPI = !piData.supabase_id;
+        const res = await SupabaseService.saveProformaInvoice(
+          piData,
+          Store.data?.orders || []
+        );
+        if (!res?.id) throw new Error('Supabase did not return the saved proforma invoice.');
+        setCloudStatus(prev => ({
+          ...prev,
+          piCount: Math.max(0, prev.piCount || 0) + (isNewPI ? 1 : 0),
+          lastSynced: new Date().toLocaleTimeString()
+        }));
+        return res;
+      };
+
+      (window as any).__supabaseDeletePI = async (piIdOrNo: string | number) => {
+        if (!isSupabaseConfigured) throw new Error('Supabase is not configured; the proforma invoice was not deleted.');
+        const ok = await SupabaseService.deleteProformaInvoice(piIdOrNo);
+        if (!ok) throw new Error('Supabase did not confirm deletion of the proforma invoice.');
+        if (ok) {
+          setCloudStatus(prev => ({
+            ...prev,
+            piCount: Math.max(0, (prev.piCount || 1) - 1),
+            lastSynced: new Date().toLocaleTimeString()
+          }));
+        }
+        return ok;
+      };
+
+      (window as any).__supabaseDeleteAllPIs = async () => {
+        if (!isSupabaseConfigured) throw new Error('Supabase is not configured; proforma invoices were not deleted.');
+        const ok = await SupabaseService.deleteAllProformaInvoices();
+        if (!ok) throw new Error('Supabase did not confirm deletion of all proforma invoices.');
+        if (ok) {
+          setCloudStatus(prev => ({
+            ...prev,
+            piCount: 0,
+            lastSynced: new Date().toLocaleTimeString()
+          }));
+        }
+        return ok;
+      };
+
+      (window as any).__supabaseDeleteAllOrders = async () => {
+        if (!isSupabaseConfigured) throw new Error('Supabase is not configured; orders were not deleted.');
+        const ok = await SupabaseService.deleteAllOrders();
+        if (!ok) throw new Error('Supabase did not confirm deletion of all orders.');
+        setCloudStatus(prev => ({
+          ...prev,
+          orderCount: 0,
+          lastSynced: new Date().toLocaleTimeString()
+        }));
+        return ok;
+      };
+
       // 11. Register Supabase Cashflow Inflow Sync and Fetch handlers
       let isSyncingCashflow = false;
       let pendingSyncRequested = false;
@@ -3358,6 +3207,7 @@ export const App: React.FC = () => {
       const doSyncCashflowInflow = async () => {
         if (!isSupabaseConfigured) return null;
         try {
+          refreshCashflowEntriesFromStore();
           const currentFy = (typeof S !== 'undefined' && S.fy) ? S.fy : 2026;
           const entriesList = Store.data?.cashflowEntries || Store.data?.entries || [];
           const officeFixedComputed = computeCashflowOutflowOfficeFixedRows(entriesList, currentFy);
@@ -3666,7 +3516,7 @@ export const App: React.FC = () => {
             }
             setCloudStatus(prev => ({
               ...prev,
-              transactionCount: (prev.transactionCount || 0) + 1,
+              transactionCount: (prev.transactionCount || 0) + (action === 'create' || action === 'restore' ? 1 : 0),
               lastSynced: new Date().toLocaleTimeString()
             }));
           }
@@ -3724,19 +3574,23 @@ export const App: React.FC = () => {
       };
 
       (window as any).__supabaseCancelTransaction = async (idOrSupabaseId: string | number, entry?: any) => {
-        if (!isSupabaseConfigured) return false;
+        if (!isSupabaseConfigured) throw new Error('Supabase is not configured; the transaction was not moved to Trash.');
         const res = await SupabaseService.cancelTransaction(idOrSupabaseId, entry);
         if (!res) throw new Error('Failed to cancel transaction in Supabase.');
         const before = entry ? { ...entry, deleted: false, status: 'Active' } : null;
         const after = entry ? { ...entry, deleted: true, status: 'Cancelled' } : null;
-        await recordSupabaseAudit(
-          'delete',
-          'entries',
-          entry?.supabase_id || idOrSupabaseId,
-          transactionAuditSummary(entry || {}),
-          before,
-          after
-        );
+        try {
+          await recordSupabaseAudit(
+            'delete',
+            'entries',
+            entry?.supabase_id || idOrSupabaseId,
+            transactionAuditSummary(entry || {}),
+            before,
+            after
+          );
+        } catch (error) {
+          console.warn('Transaction moved to Trash, but its audit record could not be saved:', error);
+        }
         (window as any).__excludeLedgerTransactionFromSummary?.(idOrSupabaseId);
         void syncCreditedDebitedFromEntries(Store.data?.entries || []).catch(error => {
           console.warn('By Account Credited & Debited sync failed after transaction cancellation:', error);
@@ -3752,7 +3606,7 @@ export const App: React.FC = () => {
         entry?: any,
         options: { skipRefresh?: boolean } = {}
       ) => {
-        if (!isSupabaseConfigured) return true;
+        if (!isSupabaseConfigured) throw new Error('Supabase is not configured; the transaction was not permanently deleted.');
         if (!options.skipRefresh && (entry?.type === 'outflow' || entry?.type === 'inflow') && entry?.date) {
           const categoryName = String(api.get('categories', entry.categoryId)?.name || entry.category || '')
             .toLowerCase().replace(/[â€“â€”]/g, '-').replace(/\s+/g, ' ').trim();
@@ -3810,14 +3664,18 @@ export const App: React.FC = () => {
         const ok = await SupabaseService.deleteTransaction(idOrSupabaseId, entry);
         if (!ok) throw new Error('Failed to delete transaction from Supabase.');
         if (ok) {
-          await recordSupabaseAudit(
-            'purge',
-            'entries',
-            entry?.supabase_id || idOrSupabaseId,
-            `Permanently deleted · ${transactionAuditSummary(entry || {})}`,
-            entry,
-            null
-          );
+          try {
+            await recordSupabaseAudit(
+              'delete',
+              'entries',
+              entry?.supabase_id || idOrSupabaseId,
+              `Permanently deleted · ${transactionAuditSummary(entry || {})}`,
+              entry,
+              null
+            );
+          } catch (error) {
+            console.warn('Transaction was permanently deleted, but its audit record could not be saved:', error);
+          }
           (window as any).__excludeLedgerTransactionFromSummary?.(idOrSupabaseId);
           if (!options.skipRefresh) {
             setCloudStatus(prev => ({
@@ -3828,7 +3686,11 @@ export const App: React.FC = () => {
           }
         }
         if (!options.skipRefresh) {
-          await syncCreditedDebitedFromEntries(Store.data?.entries || []);
+          try {
+            await syncCreditedDebitedFromEntries(Store.data?.entries || []);
+          } catch (error) {
+            console.warn('By Account Credited & Debited sync failed after permanently deleting the transaction:', error);
+          }
           try {
             await triggerCashflowSync();
           } catch (e) {
@@ -3840,6 +3702,34 @@ export const App: React.FC = () => {
       (window as any).__supabaseRefreshAfterTransactionPurge = async () => {
         await syncCreditedDebitedFromEntries(Store.data?.entries || []);
         await triggerCashflowSync();
+      };
+
+      (window as any).__supabaseDeleteAllTransactions = async () => {
+        if (!isSupabaseConfigured) throw new Error('Supabase is not configured; transactions were not deleted.');
+        const ok = await SupabaseService.deleteAllTransactions();
+        if (!ok) throw new Error('Supabase did not confirm deletion of all transactions.');
+        if (Store.data) {
+          Store.data.entries = [];
+          Store.data.cashflowEntries = [];
+          Store.data.supabaseTransactionIds = [];
+          Store.data.authoritativeAccountTransactions = [];
+        }
+        await doSyncCashflowInflow();
+        try {
+          await syncCashOutflowSummary();
+        } catch (e) {
+          console.warn('syncCashOutflowSummary after deleteAllTransactions error:', e);
+        }
+        try {
+          await syncCreditedDebitedFromEntries([]);
+        } catch (e) {
+          console.warn('syncCreditedDebitedFromEntries after deleteAllTransactions error:', e);
+        }
+        setCloudStatus(prev => ({
+          ...prev,
+          transactionCount: 0,
+          lastSynced: new Date().toLocaleTimeString()
+        }));
       };
 
       (window as any).__supabaseFetchCashflowInflow = async () => {
@@ -4643,9 +4533,10 @@ export const App: React.FC = () => {
               loadSupabaseProjects(),
               loadSupabaseBankAccounts(),
               loadSupabaseCategories(),
-              loadSupabaseOrders(),
               loadSupabaseTransactions()
             ]);
+            await loadSupabaseOrders();
+            await loadSupabasePIs();
             await loadSupabaseCashflowTables();
           } finally {
             isHydratingSupabase.current = false;
@@ -4681,8 +4572,11 @@ export const App: React.FC = () => {
       delete (window as any).__supabaseDeletePayVendorAttachments;
       delete (window as any).__supabaseUploadFormAttachments;
       delete (window as any).__supabaseDeleteFormAttachments;
+      delete (window as any).__supabaseUploadSalesAttachments;
+      delete (window as any).__supabaseDeleteSalesAttachments;
       delete (window as any).__supabaseSavePayEmployeeEntry;
       delete (window as any).__supabaseLoadPayEmployeeEntries;
+      delete (window as any).__supabaseDeletePayEmployeeEntry;
       delete (window as any).__supabaseSaveTaxStatutoryEntry;
       delete (window as any).__supabaseLoadTaxStatutoryEntries;
       delete (window as any).__supabaseDeleteTaxStatutoryEntry;
@@ -4711,9 +4605,14 @@ export const App: React.FC = () => {
       delete (window as any).__supabaseDeleteCategory;
       delete (window as any).__supabaseSaveOrder;
       delete (window as any).__supabaseDeleteOrder;
+      delete (window as any).__supabaseSavePI;
+      delete (window as any).__supabaseDeletePI;
+      delete (window as any).__supabaseDeleteAllPIs;
+      delete (window as any).__supabaseDeleteAllOrders;
       delete (window as any).__supabaseSaveTransaction;
       delete (window as any).__supabaseCancelTransaction;
       delete (window as any).__supabaseDeleteTransaction;
+      delete (window as any).__supabaseDeleteAllTransactions;
       delete (window as any).__supabaseRefreshAfterTransactionPurge;
       delete (window as any).__supabaseSaveAccountTransfer;
       delete (window as any).__supabaseSetAccountTransferDeleted;
@@ -4773,7 +4672,7 @@ export const App: React.FC = () => {
       delete (window as any).openAddBankAccountModal;
       delete (window as any).openAddCategoryModal;
     };
-  }, [loadSupabaseClients, loadSupabaseVendors, loadSupabaseEmployees, loadSupabaseOtherParties, loadSupabaseProjects, loadSupabaseDepartments, loadSupabaseBankAccounts, loadSupabaseCategories, loadSupabaseOrders, loadSupabaseTransactions, loadSupabaseCashflowTables]);
+  }, [loadSupabaseClients, loadSupabaseVendors, loadSupabaseEmployees, loadSupabaseOtherParties, loadSupabaseProjects, loadSupabaseDepartments, loadSupabaseBankAccounts, loadSupabaseCategories, loadSupabaseOrders, loadSupabasePIs, loadSupabaseTransactions, loadSupabaseCashflowTables]);
 
   return (
     <>
@@ -4803,10 +4702,10 @@ export const App: React.FC = () => {
                 onClick={() => setShowCloudModal(true)}
                 title={
                   cloudStatus.connected
-                    ? `Supabase Connected · ${cloudStatus.clientCount ?? 0} clients, ${cloudStatus.vendorCount ?? 0} vendors, ${cloudStatus.transactionCount ?? 0} transactions, ${cloudStatus.orderCount ?? 0} orders · Last synced: ${cloudStatus.lastSynced || 'Just now'}`
+                    ? `Supabase Connected · ${cloudStatus.clientCount ?? 0} clients, ${cloudStatus.vendorCount ?? 0} vendors, ${cloudStatus.transactionCount ?? 0} transactions, ${cloudStatus.orderCount ?? 0} orders, ${cloudStatus.piCount ?? 0} PIs · Last synced: ${cloudStatus.lastSynced || 'Just now'}`
                     : cloudStatus.configured
-                    ? 'Supabase Configured (Connecting...)'
-                    : 'Local Mode (Click to connect Supabase)'
+                      ? 'Supabase Configured (Connecting...)'
+                      : 'Local Mode (Click to connect Supabase)'
                 }
               >
                 <span className="cloud-dot"></span>
@@ -4814,10 +4713,10 @@ export const App: React.FC = () => {
                   {cloudStatus.syncing
                     ? 'Syncing...'
                     : cloudStatus.connected
-                    ? `Supabase (${cloudStatus.transactionCount ?? 0} txns · ${cloudStatus.orderCount ?? 0} orders · ${cloudStatus.clientCount ?? 0} clients · ${cloudStatus.vendorCount ?? 0} vendors)`
-                    : cloudStatus.configured
-                    ? 'Connecting'
-                    : 'Local Mode'}
+                      ? `Supabase (${cloudStatus.transactionCount ?? 0} txns · ${cloudStatus.orderCount ?? 0} orders · ${cloudStatus.piCount ?? 0} PIs · ${cloudStatus.clientCount ?? 0} clients · ${cloudStatus.vendorCount ?? 0} vendors)`
+                      : cloudStatus.configured
+                        ? 'Connecting'
+                        : 'Local Mode'}
                 </span>
               </button>
 
@@ -4861,8 +4760,8 @@ export const App: React.FC = () => {
                     {cloudStatus.connected
                       ? `Connected (${cloudStatus.transactionCount ?? 0} transactions, ${cloudStatus.orderCount ?? 0} orders, ${cloudStatus.clientCount ?? 0} clients, ${cloudStatus.vendorCount ?? 0} vendors)`
                       : cloudStatus.configured
-                      ? 'Connecting to Supabase...'
-                      : 'Running in Local Mode'}
+                        ? 'Connecting to Supabase...'
+                        : 'Running in Local Mode'}
                   </strong>
                   <div className="sub" style={{ fontSize: '12px', color: 'var(--muted)' }}>
                     {cloudStatus.lastSynced ? `Last synchronized at ${cloudStatus.lastSynced}` : 'Local data persistence'}
@@ -4880,7 +4779,9 @@ export const App: React.FC = () => {
                 <strong>Table Integration</strong>
                 <p style={{ marginTop: '6px', color: 'var(--ink-2)', lineHeight: '1.5' }}>
                   Transactions: <code>fss_table_transactions</code>.<br />
-                  Orders: <code>fss_table_orders</code>, <code>fss_table_order_departments</code>, <code>fss_table_order_milestones</code>, <code>fss_table_order_documents</code>.<br />
+                  Orders: <code>fss_table_order_po</code>, <code>fss_table_order_departments</code>, <code>fss_table_order_payment_terms</code>, <code>fss_table_order_details</code>.<br />
+                  Department order books: <code>order_book_design</code>, <code>order_book_engineering</code>, <code>order_book_operations_admin</code>, <code>order_book_hr</code>, <code>order_book_sales_bd</code>, <code>order_book_finance</code> (current calendar year, derived from saved splits).<br />
+                  PI department books: <code>pi_engineering</code>, <code>pi_design</code>, <code>pi_operations_admin</code>, <code>pi_finance</code>, <code>pi_hr</code>, <code>pi_sales_bd</code> (current calendar year, split by each order's departments).<br />
                   Clients: <code>fss_client</code> &amp; <code>fss_client_people</code>.<br />
                   Vendors: <code>fss_vendor</code> &amp; <code>fss_vendor_people</code>.<br />
                   Employees: <code>fss_employe</code>.<br />
@@ -4893,7 +4794,7 @@ export const App: React.FC = () => {
                   People Outflow: <code>fss_outflow_oc_people</code> ({cloudStatus.peopleCount ?? '—'}), <code>fss_outflow_oc_people_report</code> (View).
                 </p>
                 <div style={{ marginTop: '8px', fontSize: '12px', color: 'var(--muted)' }}>
-                  Target tables: <code>public.fss_operation_receipts</code>, <code>public.fss_income</code>, <code>public.fss_financing</code>, <code>public.fss_cash_inflow</code>, <code>public.fss_outflow_oc_people</code>, <code>public.fss_table_transactions</code>, <code>public.fss_table_orders</code>, <code>public.fss_client</code>, <code>public.fss_vendor</code>, <code>public.fss_employe</code>, <code>public.fss_other_parties</code>, <code>public.fss_projects</code>, <code>public.fss_departments</code>, <code>public.fss_bank_accounts</code>, <code>public.fss_categories</code>
+                  Target tables: <code>fss.fss_operation_receipts</code>, <code>fss.fss_income</code>, <code>fss.fss_financing</code>, <code>fss.fss_cash_inflow</code>, <code>fss.fss_outflow_oc_people</code>, <code>fss.fss_table_transactions</code>, <code>fss.fss_table_order_po</code>, <code>fss.fss_table_order_departments</code>, <code>fss.fss_table_order_payment_terms</code>, <code>fss.fss_table_order_details</code>, <code>fss.order_book_design</code>, <code>fss.order_book_engineering</code>, <code>fss.order_book_operations_admin</code>, <code>fss.order_book_hr</code>, <code>fss.order_book_sales_bd</code>, <code>fss.order_book_finance</code>, <code>fss.pi_engineering</code>, <code>fss.pi_design</code>, <code>fss.pi_operations_admin</code>, <code>fss.pi_finance</code>, <code>fss.pi_hr</code>, <code>fss.pi_sales_bd</code>, <code>fss.fss_client</code>, <code>fss.fss_vendor</code>, <code>fss.fss_employe</code>, <code>fss.fss_other_parties</code>, <code>fss.fss_projects</code>, <code>fss.fss_departments</code>, <code>fss.fss_bank_accounts</code>, <code>fss.fss_categories</code>
                 </div>
               </div>
 
