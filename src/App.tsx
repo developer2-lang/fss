@@ -146,6 +146,48 @@ function transactionAuditSummary(transaction: any): string {
 let creditedDebitedSyncQueue: Promise<void> = Promise.resolve();
 let byAccountTransferSyncKey = '';
 
+function applyLocalTransferBalance(
+  entry: any,
+  direction: 1 | -1
+): void {
+  if (!entry || String(entry.type || entry.transaction_type || '').toLowerCase() !== 'transfer') return;
+  const amount = Math.abs(Number(entry.amount ?? entry.net_cash ?? entry.taxable_amount) || 0);
+  if (!amount) return;
+  const entryDate = String(entry.date || entry.transaction_date || '').slice(0, 10);
+  const monthKeys = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+  const month = monthKeys[Number(entryDate.slice(5, 7)) - 1];
+  if (!month) return;
+
+  const accounts = Store.data?.accounts || [];
+  const findAccount = (id: any, name: any) => accounts.find((account: any) =>
+    String(account.id) === String(id) ||
+    String(account.supabase_id || '') === String(id) ||
+    (name && String(account.name || '').trim().toLowerCase() === String(name).trim().toLowerCase())
+  );
+  const source = findAccount(
+    entry.accountId || entry.transfer_from_account_id,
+    entry.transferFromAccountName || entry.transfer_from_account_name
+  );
+  const destination = findAccount(
+    entry.toAccountId || entry.transfer_to_account_id,
+    entry.transferToAccountName || entry.transfer_to_account_name
+  );
+
+  const applyAmount = (account: any, delta: number) => {
+    if (!account) return;
+    account.balanceByMonth = account.balanceByMonth || {};
+    account.monthlyBalances = account.monthlyBalances || {};
+    account.balanceByMonth[month] = Number(account.balanceByMonth[month] ?? 0) + delta;
+    account.monthlyBalances[month] = account.balanceByMonth[month];
+    if (month === monthKeys[new Date().getMonth()]) {
+      account.balanceToday = account.balanceByMonth[month];
+    }
+  };
+  applyAmount(source, -(amount * direction));
+  applyAmount(destination, amount * direction);
+  Store.persist();
+}
+
 function syncCreditedDebitedFromEntries(entries?: any[]): Promise<void> {
   const sync = async () => {
     const currentFy = (typeof S !== 'undefined' && S.fy) ? S.fy : 2026;
@@ -475,6 +517,23 @@ export function convertFssBankAccountToLocal(acc: any) {
   else if (rawType === 'fixed deposit' || rawType === 'fd') localType = 'fd';
   else localType = 'bank';
 
+  const monthKeys = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+  const currentMonth = monthKeys[new Date().getMonth()];
+  const balanceByMonth = {
+    jan: acc.balance_jan == null ? null : Number(acc.balance_jan),
+    feb: acc.balance_feb == null ? null : Number(acc.balance_feb),
+    mar: acc.balance_mar == null ? null : Number(acc.balance_mar),
+    apr: acc.balance_apr == null ? null : Number(acc.balance_apr),
+    may: acc.balance_may == null ? null : Number(acc.balance_may),
+    jun: acc.balance_jun == null ? null : Number(acc.balance_jun),
+    jul: acc.balance_jul == null ? null : Number(acc.balance_jul),
+    aug: acc.balance_aug == null ? null : Number(acc.balance_aug),
+    sep: acc.balance_sep == null ? null : Number(acc.balance_sep),
+    oct: acc.balance_oct == null ? null : Number(acc.balance_oct),
+    nov: acc.balance_nov == null ? null : Number(acc.balance_nov),
+    dec: acc.balance_dec == null ? null : Number(acc.balance_dec)
+  };
+
   return {
     id: String(acc.id),
     supabase_id: acc.id,
@@ -483,6 +542,8 @@ export function convertFssBankAccountToLocal(acc: any) {
     number: acc.account_number_masked || '',
     openingBalance: Number(acc.opening_balance) || 0,
     openingBalanceDate: acc.opening_balance_date || '2025-04-01',
+    balanceToday: balanceByMonth[currentMonth] ?? (acc.balance_today == null ? null : Number(acc.balance_today)),
+    balanceByMonth,
     active: true,
     createdAt: acc.created_at || new Date().toISOString()
   };
@@ -616,6 +677,7 @@ export function convertFssOrderToLocal(
     if (cMatch) clientId = cMatch.id;
     else if (!clientId) clientId = String(so.client_id);
   }
+
   if (!clientId && so.client_name) {
     const cMatch = (clients || []).find((c: any) => c.name && c.name.trim().toLowerCase() === so.client_name.trim().toLowerCase());
     if (cMatch) clientId = cMatch.id;
@@ -725,6 +787,78 @@ export function convertFssOrderToLocal(
     updatedAt: so.updated_at || new Date().toISOString(),
     deleted: false
   };
+}
+
+function computeUiOrderBookRows(
+  orders: any[] = [],
+  parties: any[] = [],
+  departments: any[] = []
+): Array<Record<string, any>> {
+  const monthKeys = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+  const fiscalYear = Number(S.fy || 0);
+  const fiscalStart = fiscalYear ? `${fiscalYear}-04-01` : '';
+  const fiscalEnd = fiscalYear ? `${fiscalYear + 1}-03-31` : '';
+  const partyNames = new Map(
+    parties.map((party: any) => [
+      String(party.id),
+      String(party.name || party.client_name || '').trim()
+    ])
+  );
+  const departmentNames = new Map(
+    departments.map((department: any) => [
+      String(department.id),
+      String(department.name || '').trim()
+    ])
+  );
+  const totals = new Map<string, Record<string, number | string>>();
+
+  orders.forEach((order: any) => {
+    if (!order || order.deleted || order.status === 'cancelled') return;
+    const clientName = partyNames.get(String(order.clientId)) ||
+      String(order.clientName || order.client_name || '').trim();
+    const orderDate = String(order.date || order.order_date || '').slice(0, 10);
+    if (!clientName || !/^\d{4}-\d{2}-\d{2}$/.test(orderDate)) return;
+    if (fiscalStart && (orderDate < fiscalStart || orderDate > fiscalEnd)) return;
+
+    const rawSplits = Array.isArray(order.split) ? order.split : [];
+    const splits = rawSplits.length > 0
+      ? rawSplits
+        .filter((split: any) => split.departmentId)
+        .map((split: any) => ({
+          departmentId: String(split.departmentId),
+          amount: Number(split.amount) || 0
+        }))
+      : [{ departmentId: String(order.departmentId || ''), amount: Number(order.taxable) || 0 }];
+    const splitTotal = splits.reduce((sum: number, split: any) => sum + split.amount, 0);
+    if (splitTotal <= 0) return;
+
+    const month = monthKeys[Number(orderDate.slice(5, 7)) - 1];
+    if (!month) return;
+
+    splits.forEach((split: any) => {
+      const departmentName = departmentNames.get(split.departmentId) ||
+        String(split.department_name || split.departmentName || split.departmentId || '').trim();
+      if (!departmentName) return;
+      const key = `${departmentName}\u0000${clientName}`;
+      const row = totals.get(key) || {
+        department_name: departmentName,
+        client_name: clientName,
+        jan: 0, feb: 0, mar: 0, apr: 0, may: 0, jun: 0,
+        jul: 0, aug: 0, sep: 0, oct: 0, nov: 0, dec: 0,
+        fy_to_date: 0
+      };
+      const amount = Math.round(split.amount * 100) / 100;
+      row[month] = Number(row[month]) + amount;
+      row.fy_to_date = Number(row.fy_to_date) + amount;
+      totals.set(key, row);
+    });
+  });
+
+  return [...totals.values()].map(row => ({
+    ...row,
+    ...Object.fromEntries(monthKeys.map(month => [month, Math.round(Number(row[month]) * 100) / 100])),
+    fy_to_date: Math.round(Number(row.fy_to_date) * 100) / 100
+  }));
 }
 
 // Convert Supabase fss_table_transactions rows into CRM entry format
@@ -1678,27 +1812,35 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  // Hydrate orders from Supabase fss_table_orders
+  // Hydrate orders from Supabase fss_table_order_po
   const loadSupabaseOrders = useCallback(async () => {
     if (!isSupabaseConfigured) return;
     try {
       setCloudStatus(prev => ({ ...prev, syncing: true, error: null }));
-      let supabaseOrders = await SupabaseService.loadOrdersFromSupabase();
+      const localOrders = Store.data?.orders || [];
+      const validOrders = localOrders.filter((o: any) => o.orderNo && !o.deleted);
 
-      // If fss_table_orders is empty in Supabase, auto-seed with local active orders
-      if (supabaseOrders.length === 0 && Store.data?.orders) {
-        const validOrders = Store.data.orders.filter((o: any) => o.orderNo && !o.deleted);
-        if (validOrders.length > 0) {
-          console.log('fss_table_orders table is empty in Supabase. Syncing existing orders to Supabase...');
-          await SupabaseService.syncLocalOrdersToSupabase(
-            Store.data.orders,
-            Store.data.parties || [],
-            Store.data.projects || [],
-            Store.data.departments || []
-          );
-          supabaseOrders = await SupabaseService.loadOrdersFromSupabase();
-        }
+      if (validOrders.length > 0) {
+        await SupabaseService.syncLocalOrdersToSupabase(
+          validOrders,
+          Store.data.parties || [],
+          Store.data.projects || [],
+          Store.data.departments || []
+        );
       }
+
+      await SupabaseService.syncOrderBooksFromUi(
+        computeUiOrderBookRows(localOrders, Store.data.parties || [], Store.data.departments || [])
+      );
+
+      const uiPoNumbers = new Set(
+        validOrders.map((order: any) =>
+          String(order.orderNo || order.order_number || order.po_number || '').trim().toLowerCase()
+        ).filter(Boolean)
+      );
+      const supabaseOrders = (await SupabaseService.loadOrdersFromSupabase()).filter((order: any) =>
+        uiPoNumbers.has(String(order.po_number || order.order_number || '').trim().toLowerCase())
+      );
 
       if (supabaseOrders && Store.data?.orders) {
         supabaseOrders.forEach((so: any) => {
@@ -3173,6 +3315,13 @@ export const App: React.FC = () => {
           Store.data?.departments || []
         );
         if (res) {
+          await SupabaseService.syncOrderBooksFromUi(
+            computeUiOrderBookRows(
+              Store.data?.orders || [],
+              Store.data?.parties || [],
+              Store.data?.departments || []
+            )
+          );
           setCloudStatus(prev => ({
             ...prev,
             orderCount: (prev.orderCount || 0) + 1,
@@ -3186,6 +3335,13 @@ export const App: React.FC = () => {
         if (!isSupabaseConfigured) return false;
         const ok = await SupabaseService.deleteOrder(orderIdOrNo);
         if (ok) {
+          await SupabaseService.syncOrderBooksFromUi(
+            computeUiOrderBookRows(
+              Store.data?.orders || [],
+              Store.data?.parties || [],
+              Store.data?.departments || []
+            )
+          );
           setCloudStatus(prev => ({
             ...prev,
             orderCount: Math.max(0, (prev.orderCount || 1) - 1),
@@ -3409,6 +3565,10 @@ export const App: React.FC = () => {
           transferId,
           Store.data?.accounts || []
         );
+        if (transferId && auditBefore) {
+          applyLocalTransferBalance(auditBefore, -1);
+        }
+        applyLocalTransferBalance(entry, 1);
         setCloudStatus(prev => ({
           ...prev,
           connected: true,
@@ -3435,6 +3595,7 @@ export const App: React.FC = () => {
         const before = entry ? { ...entry, deleted: !deleted, status: deleted ? 'Active' : 'Cancelled' } : null;
         const result = await SupabaseService.setAccountTransferDeleted(id, deleted, deletedBy);
         if (result) {
+          applyLocalTransferBalance(entry, deleted ? -1 : 1);
           // Keep the local cache in the same state as Supabase immediately.
           // Without this, balance cards could keep counting a deleted transfer
           // until the next full hydration/reload.
@@ -4178,6 +4339,58 @@ export const App: React.FC = () => {
         return numVal;
       };
 
+      (window as any).__updateAccountBalanceToday = async (
+        accId: string | number,
+        newValue: number | string | null
+      ) => {
+        const account = (Store.data?.accounts || []).find((candidate: any) =>
+          String(candidate.id) === String(accId) ||
+          String(candidate.supabase_id || '') === String(accId)
+        );
+        if (!account) throw new Error('Bank account not found.');
+
+        const balanceToday = newValue === null || newValue === '' || isNaN(Number(newValue))
+          ? null
+          : Number(newValue);
+        account.balanceToday = balanceToday;
+        const currentMonthCol = [
+          'jan', 'feb', 'mar', 'apr', 'may', 'jun',
+          'jul', 'aug', 'sep', 'oct', 'nov', 'dec'
+        ][new Date().getMonth()];
+        account.balanceByMonth = account.balanceByMonth || {};
+        account.monthlyBalances = account.monthlyBalances || {};
+        if (balanceToday !== null) {
+          account.balanceByMonth[currentMonthCol] = balanceToday;
+          account.monthlyBalances[currentMonthCol] = balanceToday;
+        } else {
+          delete account.balanceByMonth[currentMonthCol];
+          delete account.monthlyBalances[currentMonthCol];
+        }
+        if (Store.data) {
+          Store.data.account_monthly_balances = Store.data.account_monthly_balances || {};
+          const key = String(account.id);
+          Store.data.account_monthly_balances[key] = account.monthlyBalances;
+        }
+        Store.persist();
+
+        if (isSupabaseConfigured) {
+          await SupabaseService.saveBankAccount({
+            supabase_id: account.supabase_id || account.id,
+            account_name: account.name,
+            account_type: account.type,
+            account_number_masked: account.number,
+            opening_balance: account.openingBalance,
+            opening_balance_date: account.openingBalanceDate || Store.data?.settings?.openingDate || '2025-04-01',
+            balance_today: balanceToday,
+            balance_month: currentMonthCol,
+            balance_value: balanceToday
+          });
+        }
+
+        render({ keepScroll: true });
+        return balanceToday;
+      };
+
       (window as any).__updateByAccountCreditedDebitedCell = async (id: number | string, monthCol: string, newValue: number | string | null) => {
         if (!isSupabaseConfigured) return null;
         setCloudStatus(prev => ({ ...prev, syncing: true, error: null }));
@@ -4529,6 +4742,7 @@ export const App: React.FC = () => {
       delete (window as any).__loadByAccountCreditedDebited;
       delete (window as any).__updateByAccountCreditedDebitedCell;
       delete (window as any).__updateAccountBalanceCell;
+      delete (window as any).__updateAccountBalanceToday;
       delete (window as any).__insertByAccountCreditedDebited;
       delete (window as any).__deleteByAccountCreditedDebited;
       delete (window as any).__syncByAccountCreditedDebited;

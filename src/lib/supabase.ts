@@ -917,12 +917,23 @@ export function computeByAccountCreditedDebitedRows(
 
       if (!isCredit) {
         // Debited / Outflow
-        entryAccName = entry.paid_from || entry.account_name || entry.accountName || entry.account || '';
-        entryAccId = entry.accountId;
+        entryAccName = entry.transferFromAccountName ||
+          entry.transfer_from_account_name ||
+          entry.paid_from ||
+          entry.account_name ||
+          entry.accountName ||
+          entry.account ||
+          '';
+        entryAccId = entry.transferFromAccountId ||
+          entry.transfer_from_account_id ||
+          entry.accountId;
       } else {
         // Credited / Inflow
-        const accId = (entry.type === 'transfer' && entry.toAccountId) ? entry.toAccountId : entry.accountId;
-        entryAccName = entry.received_into || entry.account_name || entry.accountName || entry.account || '';
+        const isTransfer = String(entry.type || entry.transaction_type || '').toLowerCase() === 'transfer';
+        const accId = isTransfer ? (entry.toAccountId || entry.transfer_to_account_id) : entry.accountId;
+        entryAccName = isTransfer
+          ? (entry.transferToAccountName || entry.transfer_to_account_name || entry.received_into || '')
+          : (entry.received_into || entry.account_name || entry.accountName || entry.account || '');
         entryAccId = accId;
       }
 
@@ -995,9 +1006,9 @@ export function computeByAccountCreditedDebitedRows(
       // 1. Debited (Outflows & Transfers out)
       const debitedEntries = matching.filter(e => {
         if (e.type === 'outflow' || String(e.transaction_type || '').toLowerCase() === 'outflow') return matchesAccount(e, false);
-        // Transfers move money between the company's own accounts. They are
-        // shown in Transactions and handled by account balances, but must not
-        // inflate this credited/debited cash summary.
+        if (String(e.type || e.transaction_type || '').toLowerCase() === 'transfer') {
+          return matchesAccount(e, false);
+        }
         return false;
       });
       const debitedSum = debitedEntries.reduce((sum, e) => {
@@ -1010,8 +1021,9 @@ export function computeByAccountCreditedDebitedRows(
       // 2. Credited (Inflows & Transfers in)
       const creditedEntries = matching.filter(e => {
         if (e.type === 'inflow' || String(e.transaction_type || '').toLowerCase() === 'inflow') return matchesAccount(e, true);
-        // Keep transfers out of this summary so it agrees with the ledger's
-        // net cash total for the selected account.
+        if (String(e.type || e.transaction_type || '').toLowerCase() === 'transfer') {
+          return matchesAccount(e, true);
+        }
         return false;
       });
       const creditedSum = creditedEntries.reduce((sum, e) => {
@@ -3189,6 +3201,10 @@ export const SupabaseService = {
     openingBalance?: number | string | null;
     opening_balance_date?: string | null;
     openingBalanceDate?: string | null;
+    balance_today?: number | string | null;
+    balanceToday?: number | string | null;
+    balance_month?: string | null;
+    balance_value?: number | string | null;
   }): Promise<any> {
     if (!supabase) {
       throw new Error('Supabase is not configured. Please check your .env configuration.');
@@ -3206,6 +3222,15 @@ export const SupabaseService = {
 
     const openingBal = Number(accountData.opening_balance ?? accountData.openingBalance ?? 0);
     const openingDate = (accountData.opening_balance_date || accountData.openingBalanceDate || '2025-04-01').trim();
+    const balanceTodayValue = accountData.balance_today ?? accountData.balanceToday;
+    const balanceToday = balanceTodayValue === null || balanceTodayValue === undefined || balanceTodayValue === ''
+      ? null
+      : Number(balanceTodayValue);
+    const balanceMonth = String(accountData.balance_month || '').trim().toLowerCase();
+    const allowedBalanceMonths = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+    if (balanceMonth && !allowedBalanceMonths.includes(balanceMonth)) {
+      throw new Error(`Invalid balance month: ${balanceMonth}`);
+    }
 
     const payload: any = {
       account_name: accName,
@@ -3215,6 +3240,15 @@ export const SupabaseService = {
       opening_balance_date: openingDate || '2025-04-01',
       updated_at: new Date().toISOString()
     };
+    if (accountData.balance_today !== undefined || accountData.balanceToday !== undefined) {
+      payload.balance_today = balanceToday !== null && !isNaN(balanceToday) ? balanceToday : null;
+    }
+    if (balanceMonth) {
+      const balanceValue = accountData.balance_value === null || accountData.balance_value === undefined || accountData.balance_value === ''
+        ? null
+        : Number(accountData.balance_value);
+      payload[`balance_${balanceMonth}`] = balanceValue !== null && !isNaN(balanceValue) ? balanceValue : null;
+    }
 
     const existingId = accountData.supabase_id || (!isNaN(Number(accountData.id)) ? Number(accountData.id) : null);
     let bankAccount: any = null;
@@ -3894,10 +3928,10 @@ export const SupabaseService = {
 
   /**
    * Saves an order and its associated departments, payment terms, and details into Supabase tables:
-   * - public.fss_table_order_po
-   * - public.fss_table_order_departments
-   * - public.fss_table_order_payment_terms
-   * - public.fss_table_order_details
+   * - fss.fss_table_order_po
+   * - fss.fss_table_order_departments
+   * - fss.fss_table_order_payment_terms
+   * - fss.fss_table_order_details
    */
   async saveOrder(
     orderData: any,
@@ -4043,160 +4077,81 @@ export const SupabaseService = {
     const gstAmount = Math.max(0, Number(orderData.gstAmount ?? orderData.gst_amount ?? (preGstAmount * gstRate / 100)));
     const totalAmount = Math.max(0, Number(orderData.total ?? orderData.total_amount ?? orderData.order_total_incl_gst ?? (preGstAmount + gstAmount)));
 
-    // 4. Save into public.fss_table_order_po
-    const poPayload: any = {
+    const departmentRows = Array.isArray(orderData.split) && orderData.split.length > 0
+      ? orderData.split
+        .filter((s: any) => s.departmentId || s.department_name || s.departmentName)
+        .map((s: any) => {
+          const dp = deptList.find((d: any) => d.id === s.departmentId || d.supabase_id === s.departmentId);
+          const amount = Math.max(0, Number(s.amount != null && s.amount !== '' ? s.amount : (preGstAmount * (s.pct || 100) / 100)));
+          const percentage = Math.min(100, Math.max(0, Number(s.pct ?? s.percentage ?? (preGstAmount > 0 ? amount / preGstAmount * 100 : 0))));
+          return {
+            department_id: dp?.supabase_id || s.departmentId || null,
+            department_name: dp?.name || s.department_name || s.departmentName || s.departmentId || 'Operations / Admin',
+            amount,
+            percentage,
+            order_value_pre_gst: preGstAmount,
+            gst_rate: gstRate,
+            gst_type: gstType,
+            order_total_incl_gst: totalAmount
+          };
+        })
+      : [{
+        department_id: deptList.find((d: any) => d.id === orderData.departmentId)?.supabase_id || orderData.departmentId || null,
+        department_name: deptList.find((d: any) => d.id === orderData.departmentId)?.name ||
+          orderData.department_name || orderData.departmentId || 'Operations / Admin',
+        amount: preGstAmount,
+        percentage: 100,
+        order_value_pre_gst: preGstAmount,
+        gst_rate: gstRate,
+        gst_type: gstType,
+        order_total_incl_gst: totalAmount
+      }];
+
+    const rawTerms = Array.isArray(orderData.terms) && orderData.terms.length > 0
+      ? orderData.terms
+      : [{ label: '100% on delivery', pct: 100 }];
+    const paymentTerms = rawTerms.map((t: any, idx: number) => {
+      const percentage = Math.min(100, Math.max(0, Number(t.pct ?? t.percentage ?? 0)));
+      const isLast = idx === rawTerms.length - 1;
+      return {
+        milestone_name: String(t.label || t.milestone_name || `Milestone ${idx + 1}`).trim(),
+        milestone_amount: Math.max(0, Number(t.amount != null && t.amount !== '' ? t.amount : (preGstAmount * percentage / 100))),
+        percentage,
+        sequence_number: idx + 1,
+        is_balance: Boolean(t.is_balance ?? (isLast && rawTerms.length > 1))
+      };
+    });
+
+    const att = Array.isArray(orderData.attachments) && orderData.attachments.length > 0 ? orderData.attachments[0] : null;
+    const bundle = {
+      id: orderData.supabase_id && isUUID(orderData.supabase_id) ? orderData.supabase_id : null,
       po_number: orderNumber,
       order_date: orderDate,
+      order_type: orderData.type || orderData.order_type || 'PO',
+      status: orderData.status || 'active',
       client_id: clientId,
       client_name: clientName,
       project_id: projectId,
       project_name: projectName,
-      updated_at: new Date().toISOString()
-    };
-
-    if (orderData.supabase_id && isUUID(orderData.supabase_id)) {
-      poPayload.id = orderData.supabase_id;
-    }
-
-    const { data: savedPo, error: poErr } = await supabase
-      .from('fss_table_order_po')
-      .upsert(poPayload, { onConflict: 'po_number' })
-      .select()
-      .single();
-
-    if (poErr) {
-      console.error('Error saving order into fss_table_order_po:', poErr);
-      throw new Error(`Failed to save PO to Supabase: ${poErr.message}`);
-    }
-
-    const orderPoId = savedPo.id;
-
-    // 5. Save into public.fss_table_order_departments
-    try {
-      await supabase.from('fss_table_order_departments').delete().eq('order_po_id', orderPoId);
-
-      const deptRows: any[] = [];
-
-      if (Array.isArray(orderData.split) && orderData.split.length > 0) {
-        orderData.split.forEach((s: any) => {
-          if (!s.departmentId && !s.department_name && !s.departmentName) return;
-          const dp = deptList.find((d: any) => d.id === s.departmentId);
-          const dName = dp?.name || s.department_name || s.departmentName || s.departmentId || 'Operations / Admin';
-          const amt = Math.max(0, Number(s.amount != null && s.amount !== '' ? s.amount : (preGstAmount * (s.pct || 100) / 100)));
-          deptRows.push({
-            order_po_id: orderPoId,
-            po_number: orderNumber,
-            client_name: clientName,
-            department_name: dName,
-            amount: amt,
-            order_value_pre_gst: preGstAmount,
-            gst_rate: gstRate,
-            gst_type: gstType,
-            order_total_incl_gst: totalAmount,
-            updated_at: new Date().toISOString()
-          });
-        });
-      }
-
-      if (deptRows.length === 0) {
-        const dp = deptList.find((d: any) => d.id === orderData.departmentId);
-        const dName = dp?.name || orderData.department_name || orderData.departmentId || 'Operations / Admin';
-        deptRows.push({
-          order_po_id: orderPoId,
-          po_number: orderNumber,
-          client_name: clientName,
-          department_name: dName,
-          amount: preGstAmount,
-          order_value_pre_gst: preGstAmount,
-          gst_rate: gstRate,
-          gst_type: gstType,
-          order_total_incl_gst: totalAmount,
-          updated_at: new Date().toISOString()
-        });
-      }
-
-      if (deptRows.length > 0) {
-        await supabase.from('fss_table_order_departments').insert(deptRows);
-      }
-    } catch (dErr) {
-      console.warn('Error syncing order departments:', dErr);
-    }
-
-    // 6. Save into public.fss_table_order_payment_terms
-    try {
-      await supabase.from('fss_table_order_payment_terms').delete().eq('order_po_id', orderPoId);
-
-      const termsRows: any[] = [];
-      const rawTerms = Array.isArray(orderData.terms) && orderData.terms.length > 0
-        ? orderData.terms
-        : [{ label: '100% on delivery', pct: 100 }];
-
-      rawTerms.forEach((t: any, idx: number) => {
-        const pct = Math.min(100, Math.max(0, Number(t.pct || t.percentage || 0)));
-        const amt = Math.max(0, Number(t.amount != null && t.amount !== '' ? t.amount : Math.round(preGstAmount * pct / 100)));
-        const isLast = idx === rawTerms.length - 1;
-        const isBalance = Boolean(t.is_balance ?? (isLast && rawTerms.length > 1));
-        termsRows.push({
-          order_po_id: orderPoId,
-          po_number: orderNumber,
-          client_name: clientName,
-          milestone_name: String(t.label || t.milestone_name || `Milestone ${idx + 1}`).trim(),
-          milestone_amount: amt,
-          percentage: pct,
-          sequence_number: idx + 1,
-          is_balance: isBalance,
-          updated_at: new Date().toISOString()
-        });
-      });
-
-      if (termsRows.length > 0) {
-        await supabase.from('fss_table_order_payment_terms').insert(termsRows);
-      }
-    } catch (mErr) {
-      console.warn('Error syncing order payment terms:', mErr);
-    }
-
-    // 7. Save into public.fss_table_order_details
-    try {
-      const att = Array.isArray(orderData.attachments) && orderData.attachments.length > 0 ? orderData.attachments[0] : null;
-      const docName = att?.name || att?.file_name || orderData.document_name || null;
-      const docPath = att?.path || att?.storage_path || orderData.document_path || null;
-      const docUrl = att?.url || orderData.document_url || null;
-
-      const detailsPayload: any = {
-        order_po_id: orderPoId,
-        po_number: orderNumber,
-        client_name: clientName,
+      departments: departmentRows,
+      payment_terms: paymentTerms,
+      details: {
         scope: (orderData.scope && String(orderData.scope).trim()) || null,
         expected_completion: expectedCompletion,
         client_contact: (orderData.contact || orderData.client_contact || '').trim() || null,
         notes: (orderData.notes && String(orderData.notes).trim()) || null,
-        document_name: docName,
-        document_path: docPath,
-        document_url: docUrl,
-        updated_at: new Date().toISOString()
-      };
+        document_name: att?.name || att?.file_name || orderData.document_name || null,
+        document_path: att?.path || att?.storage_path || orderData.document_path || null,
+        document_url: att?.url || orderData.document_url || null
+      }
+    };
 
-      await supabase
-        .from('fss_table_order_details')
-        .upsert(detailsPayload, { onConflict: 'order_po_id' });
-    } catch (detErr) {
-      console.warn('Error syncing order details:', detErr);
+    const { data, error } = await supabase.rpc('fss_save_order_bundle', { p_order: bundle });
+    if (error) {
+      console.error('Error saving order bundle to Supabase:', error);
+      throw new Error(`Failed to save order to Supabase: ${error.message}`);
     }
-
-    // Return joined order
-    const { data: fullOrder } = await supabase
-      .from('fss_table_order_po')
-      .select(`
-        *,
-        fss_table_order_departments(*),
-        fss_table_order_payment_terms(*),
-        fss_table_order_details(*)
-      `)
-      .eq('id', orderPoId)
-      .single();
-
-    return fullOrder || savedPo;
+    return data;
   },
 
   /**
@@ -4205,29 +4160,26 @@ export const SupabaseService = {
   async loadOrdersFromSupabase(): Promise<any[]> {
     if (!supabase) return [];
     try {
-      const { data, error } = await supabase
-        .from('fss_table_order_po')
-        .select(`
-          *,
-          fss_table_order_departments(*),
-          fss_table_order_payment_terms(*),
-          fss_table_order_details(*)
-        `)
-        .order('order_date', { ascending: false });
-
+      const { data, error } = await supabase.rpc('fss_load_orders');
       if (error) {
-        console.warn('Error fetching orders from fss_table_order_po:', error.message);
-        // Fallback to fss_table_orders if needed
-        const { data: legacyData } = await supabase
-          .from('fss_table_orders')
-          .select(`*, fss_table_order_departments(*), fss_table_order_milestones(*), fss_table_order_documents(*)`)
-          .order('order_date', { ascending: false });
-        return legacyData || [];
+        console.warn('Error fetching orders from Supabase:', error.message);
+        return [];
       }
-      return data || [];
+      return Array.isArray(data) ? data : (data || []);
     } catch (err) {
       console.error('Unexpected error loading orders:', err);
       return [];
+    }
+  },
+
+  async syncOrderBooksFromUi(
+    rows: Array<Record<string, any>>
+  ): Promise<void> {
+    if (!supabase) return;
+    const { error } = await supabase.rpc('fss_sync_order_books', { p_rows: rows });
+    if (error) {
+      console.error('Error syncing order-book rows to Supabase:', error);
+      throw new Error(`Failed to sync order book to Supabase: ${error.message}`);
     }
   },
 
@@ -4239,25 +4191,15 @@ export const SupabaseService = {
     try {
       const idStr = String(orderIdOrNo);
       const isUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(idStr);
-      let query = supabase.from('fss_table_order_po').delete();
-      if (isUUID) {
-        query = query.eq('id', idStr);
-      } else {
-        query = query.eq('po_number', idStr);
-      }
-      const { error } = await query;
+      const { data, error } = await supabase.rpc('fss_delete_order', {
+        p_order_id: isUUID ? idStr : null,
+        p_po_number: isUUID ? null : idStr
+      });
       if (error) {
-        console.error('Error deleting order from fss_table_order_po:', error);
+        console.error('Error deleting order from Supabase:', error);
+        return false;
       }
-
-      // Also attempt cleanup on legacy fss_table_orders
-      try {
-        const q2 = supabase.from('fss_table_orders').delete();
-        if (isUUID) await q2.eq('id', idStr);
-        else await q2.eq('order_number', idStr);
-      } catch (_) {}
-
-      return true;
+      return Boolean(data);
     } catch (err) {
       console.error('Exception deleting order from Supabase:', err);
       return false;
@@ -4289,6 +4231,18 @@ export const SupabaseService = {
         console.warn('Could not sync initial order:', o.orderNo || o.po_number, err);
       }
     }
+
+    const poNumbers = valid.map((o: any) =>
+      String(o.orderNo || o.order_number || o.po_number || '').trim()
+    ).filter(Boolean);
+    const { error: reconcileError } = await supabase.rpc('fss_delete_orders_not_in', {
+      p_po_numbers: poNumbers
+    });
+    if (reconcileError) {
+      console.error('Error removing stale Supabase orders:', reconcileError);
+      throw new Error(`Failed to reconcile Supabase orders: ${reconcileError.message}`);
+    }
+
     return synced;
   },
 

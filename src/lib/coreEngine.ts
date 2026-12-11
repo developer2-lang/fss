@@ -498,7 +498,7 @@ const api = {
           ? 'Supabase denied the audit write. Apply the fss_audit_insert_rpc migration in your Supabase project.'
           : /fss_insert_audit_log|could not find the function/i.test(detail)
             ? 'The audit writer is not installed in Supabase yet. Apply the fss_audit_insert_rpc migration.'
-          : `The action was completed, but its audit log could not be saved: ${detail}`,
+            : `The action was completed, but its audit log could not be saved: ${detail}`,
         'error'
       );
       return null;
@@ -596,7 +596,6 @@ const api = {
       savedEntry = id
         ? await api.update('entries', id, e)
         : await api.create('entries', { deleted: false, attachments: [], ...e });
-      syncDisplayedAccountBalances();
       return savedEntry;
     }
     let before: any = null;
@@ -626,7 +625,6 @@ const api = {
         console.warn('Could not sync transaction to Supabase:', sbErr);
       }
     }
-    syncDisplayedAccountBalances();
     return savedEntry;
   },
   async softDelete(id) {
@@ -634,6 +632,12 @@ const api = {
     const e = api.get('entries', id);
     const before = JSON.parse(JSON.stringify(e));
     if (api.isLocked(e.date)) throw new Error(monthLabel(ymOf(e.date), true) + ' is locked.');
+    if (e.type === 'transfer') {
+      const setDeleted = typeof window !== 'undefined' && (window as any).__supabaseSetAccountTransferDeleted;
+      if (typeof setDeleted !== 'function') throw new Error('Supabase account transfer service is not ready.');
+      const result = await setDeleted(e.supabase_id || e.id, true);
+      if (result === false) throw new Error('Could not move the account transfer to Trash in Supabase.');
+    }
     if (e.supabase_tax_statutory_id && typeof window !== 'undefined' && typeof (window as any).__supabaseDeleteTaxStatutoryEntry === 'function') {
       await (window as any).__supabaseDeleteTaxStatutoryEntry(e.supabase_tax_statutory_id);
     }
@@ -646,19 +650,22 @@ const api = {
     if (e.supabase_other_income_id && typeof window !== 'undefined' && typeof (window as any).__supabaseDeleteOtherIncomeEntry === 'function') {
       await (window as any).__supabaseDeleteOtherIncomeEntry(e.supabase_other_income_id);
     }
-    // The UI delete action is a real delete in Supabase for every transaction
-    // type. This prevents deleted UI rows from remaining in the cloud tables.
-    const deleteTransaction = typeof window !== 'undefined' && (window as any).__supabaseDeleteTransaction;
-    if (typeof deleteTransaction !== 'function') throw new Error('Supabase transaction delete service is not ready.');
-    const result = await deleteTransaction(e.supabase_id || e.id, e);
-    if (result === false) throw new Error('Could not delete the transaction from Supabase.');
+    if (e.type !== 'transfer' && typeof window !== 'undefined' && typeof (window as any).__supabaseCancelTransaction === 'function') {
+      const cancelled = await (window as any).__supabaseCancelTransaction(e.supabase_id || e.id, e);
+      if (cancelled === false) throw new Error('Could not move the transaction to Trash in Supabase.');
+    }
+    if (e.type === 'transfer') {
+      const deleteTransfer = typeof window !== 'undefined' && (window as any).__supabaseDeleteTransaction;
+      if (typeof deleteTransfer !== 'function') throw new Error('Supabase account transfer service is not ready.');
+      const result = await deleteTransfer(e.supabase_id || e.id, e);
+      if (result === false) throw new Error('Could not permanently delete the account transfer from Supabase.');
+    }
     if (typeof window !== 'undefined') {
       (window as any).__excludeLedgerTransactionFromSummary?.(e.supabase_id || e.id);
     }
     Object.assign(e, { deleted: true, deletedBy: api.me().id, deletedAt: nowISO() });
     await api.log('delete', 'entries', id, describe('entries', e), null, { before, after: JSON.parse(JSON.stringify(e)) });
     Store.persist();
-    syncDisplayedAccountBalances();
     if (e.type !== 'transfer') {
       try {
         await (window as any).__refreshSupabaseAuditLogs?.();
@@ -673,11 +680,10 @@ const api = {
     const before = JSON.parse(JSON.stringify(e));
     if (api.isLocked(e.date)) throw new Error(monthLabel(ymOf(e.date), true) + ' is locked. Unlock it before restoring.');
     if (e.type === 'transfer') {
-      const saveTransfer = typeof window !== 'undefined' && (window as any).__supabaseSaveAccountTransfer;
-      if (typeof saveTransfer !== 'function') throw new Error('Supabase account transfer service is not ready.');
-      const restored = await saveTransfer(e, null, 'restore', before);
-      if (!restored?.id) throw new Error('Could not restore the account transfer in Supabase.');
-      e.supabase_id = String(restored.id);
+      const setDeleted = typeof window !== 'undefined' && (window as any).__supabaseSetAccountTransferDeleted;
+      if (typeof setDeleted !== 'function') throw new Error('Supabase account transfer service is not ready.');
+      const result = await setDeleted(e.supabase_id || e.id, false);
+      if (result === false) throw new Error('Could not restore the account transfer in Supabase.');
     }
     if (typeof window !== 'undefined') {
       (window as any).__includeLedgerTransactionInSummary?.(e.supabase_id || e.id);
@@ -688,7 +694,6 @@ const api = {
     if (e.type !== 'transfer' && typeof window !== 'undefined' && typeof (window as any).__supabaseSaveTransaction === 'function') {
       await (window as any).__supabaseSaveTransaction(e, 'restore', before);
     }
-    syncDisplayedAccountBalances();
   },
   async purge(id, options: { skipRefresh?: boolean; deferPersist?: boolean } = {}) {
     api.guard('entry.purge');
@@ -720,7 +725,6 @@ const api = {
     Store.data.entries = Store.data.entries.filter(x => x.id !== id);
     await api.log('delete', 'entries', id, `Permanently deleted · ${describe('entries', e)}`, null, { before, after: null });
     if (!options.deferPersist) Store.persist();
-    syncDisplayedAccountBalances();
   },
 
   /* ---- recurring ---- */
@@ -914,31 +918,23 @@ const Calc = {
     const a = api.get('accounts', accId); if (!a) return 0;
     const open = a.openingBalanceDate || Store.data.settings.openingDate;
     if (upto < open) return 0;
-    let b = +a.openingBalance || 0;
-    // Use exactly the same de-duplicated rows rendered by the Transactions
-    // page. This keeps Balance today, ledger totals, and transfer direction
-    // consistent for every account.
-    const entries = typeof getAllDeduplicatedTransactions === 'function'
-      ? getAllDeduplicatedTransactions()
-      : Calc.live();
-    for (const e of entries) {
-      if (!e || e.deleted || String(e.status || '').toLowerCase().includes('cancel')) continue;
-      if (e.date < open || e.date > upto) continue;
-      const amount = Math.abs(Number(e.amount ?? e.netCash ?? e.net_cash ?? e.taxable) || 0);
-      const entryType = String(e.type || e.transaction_type || '').toLowerCase();
-      const account = api.get('accounts', accId);
-      const accountName = String(account?.name || '').trim().toLowerCase();
-      const sourceMatches = String(e.accountId ?? '') === String(accId) ||
-        String(e.account_name || e.accountName || '').trim().toLowerCase() === accountName ||
-        String(e.transfer_from_account_name || e.transferFromAccountName || '').trim().toLowerCase() === accountName;
-      const destinationMatches = String(e.toAccountId ?? '') === String(accId) ||
-        String(e.transfer_to_account_name || e.transferToAccountName || '').trim().toLowerCase() === accountName;
-      if (entryType === 'inflow' && sourceMatches) b += amount;
-      else if (entryType === 'outflow' && sourceMatches) b -= amount;
-      else if (entryType === 'transfer') {
-        if (sourceMatches) b -= amount;
-        if (destinationMatches) b += amount;
+    if (upto >= TODAY) {
+      const month = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'][Number(upto.slice(5, 7)) - 1];
+      const monthBalance = a.balanceByMonth?.[month] ?? a.balanceToday;
+      if (monthBalance != null && monthBalance !== '') {
+        return r2(Number(monthBalance) || 0);
       }
+    }
+    let b = +a.openingBalance || 0;
+    for (const e of Calc.live()) {
+      if (e.date < open || e.date > upto) continue;
+      if (e.type === 'inflow' && e.accountId === accId) b += e.amount;
+      else if (e.type === 'outflow' && e.accountId === accId) b -= e.amount;
+      else if (e.type === 'transfer') {
+        if (e.accountId === accId) b -= e.amount;
+        if (e.toAccountId === accId) b += e.amount;
+      }
+      else if (e.type === 'transfer') { if (e.accountId === accId) b -= e.amount; if (e.toAccountId === accId) b += e.amount; }
     }
     return r2(b);
   },
@@ -1646,25 +1642,6 @@ const userName = id => (Store.data.users.find(u => u.id === id) || {}).name || '
 const typeChip = t => `<span class="chip ${t}">${TYPE_LABEL[t]}</span>`;
 const amtClass = e => e.type === 'inflow' ? 'in' : e.type === 'outflow' ? 'out' : 'xfer';
 const signedAmt = e => (e.type === 'inflow' ? '+' : e.type === 'outflow' ? '−' : '') + money(e.amount);
-function ledgerTransferDirection(e) {
-  if (e.type !== 'transfer') return e.type === 'inflow' ? 'in' : 'out';
-  const selected = S.ledger.accountId;
-  if (selected) {
-    const target = (Store.data.accounts || []).find(a => a.id === selected || a.supabase_id === selected);
-    const matches = id => id != null && (String(id) === String(selected) || Boolean(target?.supabase_id && String(id) === String(target.supabase_id)));
-    const targetName = String(target?.name || selected).trim().toLowerCase();
-    const fromName = String(e.transferFromAccountName || e.transfer_from_account_name || '').trim().toLowerCase();
-    const toName = String(e.transferToAccountName || e.transfer_to_account_name || '').trim().toLowerCase();
-    if (matches(e.toAccountId)) return 'in';
-    if (matches(e.accountId)) return 'out';
-    if (toName && toName === targetName) return 'in';
-    if (fromName && fromName === targetName) return 'out';
-  }
-  // In the unfiltered ledger a transfer is listed against its source account.
-  return 'out';
-}
-const ledgerAmtClass = e => ledgerTransferDirection(e);
-const ledgerSignedAmt = e => (ledgerTransferDirection(e) === 'in' ? '+' : ledgerTransferDirection(e) === 'out' ? '−' : '') + money(e.amount);
 function entryTitle(e) {
   if (e.type === 'transfer') return 'Transfer';
   const cName = e.categoryName || (typeof nameOf === 'function' ? nameOf('categories', e.categoryId) : '');
@@ -2280,8 +2257,7 @@ function ledgerFiltered() {
       const targetId = targetAcc ? targetAcc.id : L.accountId;
 
       const entryAccName = norm(e.accountName || e.account_name || e.paid_from || e.received_into || e.account || nameOf('accounts', e.accountId) || '');
-      const toAccName = norm(e.transferToAccountName || e.transfer_to_account_name || nameOf('accounts', e.toAccountId) || '');
-      const fromTransferName = norm(e.transferFromAccountName || e.transfer_from_account_name || '');
+      const toAccName = norm(nameOf('accounts', e.toAccountId) || '');
 
       const isTargetFixed = targetName.includes('fixed') || targetName.includes('fd');
       const isEntryFixed = entryAccName.includes('fixed') || entryAccName.includes('fd') || toAccName.includes('fixed') || toAccName.includes('fd');
@@ -2295,15 +2271,13 @@ function ledgerFiltered() {
       if (targetName.includes('icici') && !entryAccName.includes('icici') && !toAccName.includes('icici')) return false;
 
       const matchId = (e.accountId && (e.accountId === targetId || (targetAcc?.supabase_id && String(e.accountId) === String(targetAcc.supabase_id)))) ||
-                      (e.toAccountId && (e.toAccountId === targetId || (targetAcc?.supabase_id && String(e.toAccountId) === String(targetAcc.supabase_id))));
+        (e.toAccountId && (e.toAccountId === targetId || (targetAcc?.supabase_id && String(e.toAccountId) === String(targetAcc.supabase_id))));
 
       const matchName = targetName && (
         entryAccName === targetName ||
-        fromTransferName === targetName ||
         toAccName === targetName ||
         (entryAccName && (entryAccName.includes(targetName) || targetName.includes(entryAccName))) ||
         (toAccName && (toAccName.includes(targetName) || targetName.includes(toAccName))) ||
-        (fromTransferName && (fromTransferName.includes(targetName) || targetName.includes(fromTransferName))) ||
         (entryAccName.replace(/[-–\s]/g, '') === targetName.replace(/[-–\s]/g, ''))
       );
 
@@ -2387,11 +2361,11 @@ function ledgerResults() {
       <td style="max-width:220px"><div style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(e.type === 'transfer' ? entryParty(e) : e.partyName || nameOf('parties', e.partyId) || '—')}</div>${e.projectName ? `<div class="cell-sub">${esc(e.projectCode || e.projectName)}</div>` : ''}</td>
       <td class="nowrap">${esc(e.departmentName || nameOf('departments', e.departmentId) || '—')}</td>
       <td class="num">${e.type === 'transfer' ? '' : money(e.taxable)}</td><td class="num muted">${e.gstAmount ? money(e.gstAmount) : ''}</td><td class="num muted">${e.tdsAmount ? money(e.tdsAmount) : ''}</td>
-      <td class="num ${ledgerAmtClass(e)}" style="font-weight:600">${ledgerSignedAmt(e)}</td>
+      <td class="num ${amtClass(e)}" style="font-weight:600">${signedAmt(e)}</td>
       <td class="nowrap"><div>${esc(e.accountName || nameOf('accounts', e.accountId))}</div><div class="cell-sub">${esc(e.paymentMode)}</div></td>
       <td class="nowrap">${e.attachments && e.attachments.length ? `<span title="${e.attachments.length} attachment(s)" style="display:inline-block;width:15px">${icon('clip')}</span>` : ''}${api.isLocked(e.date) ? `<span title="Month locked" style="display:inline-block;width:15px;margin-left:4px">${icon('lock')}</span>` : ''} <button class="icon-btn xs" title="Edit transaction" data-act="edit-fss-transaction" data-id="${esc(e.id)}">${icon('edit')}</button> <button class="icon-btn xs" title="Delete transaction" data-act="delete-fss-transaction" data-id="${esc(e.id)}">${icon('trash')}</button></td></tr>`).join('')}
     </tbody></table></div>`;
-  const cards = `<div class="lcards">${slice.map(e => `<div class="lcard"><button class="grow" style="border:0;background:none;text-align:left;color:inherit;padding:0" data-act="open-entry" data-id="${esc(e.id)}"><div class="t">${esc(entryTitle(e))}</div><div class="s">${esc(entryParty(e))}</div><div class="s">${fmtDate(e.date)} · ${esc(e.departmentName || e.paymentMode)}</div></button><div><div class="amt ${ledgerAmtClass(e)}">${ledgerSignedAmt(e)}</div><div class="row" style="gap:4px;margin-top:4px"><button class="icon-btn xs" title="Edit transaction" data-act="edit-fss-transaction" data-id="${esc(e.id)}">${icon('edit')}</button><button class="icon-btn xs" title="Delete transaction" data-act="delete-fss-transaction" data-id="${esc(e.id)}">${icon('trash')}</button></div></div></div>`).join('')}</div>`;
+  const cards = `<div class="lcards">${slice.map(e => `<div class="lcard"><button class="grow" style="border:0;background:none;text-align:left;color:inherit;padding:0" data-act="open-entry" data-id="${esc(e.id)}"><div class="t">${esc(entryTitle(e))}</div><div class="s">${esc(entryParty(e))}</div><div class="s">${fmtDate(e.date)} · ${esc(e.departmentName || e.paymentMode)}</div></button><div><div class="amt ${amtClass(e)}">${signedAmt(e)}</div><div class="row" style="gap:4px;margin-top:4px"><button class="icon-btn xs" title="Edit transaction" data-act="edit-fss-transaction" data-id="${esc(e.id)}">${icon('edit')}</button><button class="icon-btn xs" title="Delete transaction" data-act="delete-fss-transaction" data-id="${esc(e.id)}">${icon('trash')}</button></div></div></div>`).join('')}</div>`;
   const pager = `<div class="pager"><span>Showing ${L.page * per + 1}–${Math.min(rows.length, L.page * per + per)} of ${rows.length}</span><span class="spacer"></span>
     <button class="btn btn-sm" data-act="lpage" data-d="-1" ${L.page ? '' : 'disabled'}>Previous</button><span>Page ${L.page + 1} / ${pages}</span><button class="btn btn-sm" data-act="lpage" data-d="1" ${L.page < pages - 1 ? '' : 'disabled'}>Next</button></div>`;
   return strip + loadStatus + table + cards + pager;
@@ -3870,10 +3844,10 @@ export function computeCashflowOutflowCapexRows(entries?: any[], fy = 2026) {
   const categories = typeof api !== 'undefined' && typeof api.list === 'function'
     ? api.list('categories').filter((c: any) => c.type === 'outflow' && bucketOf(c) === 'capex')
     : [
-        { id: 'cat_equip', name: 'Equipment & Hardware' },
-        { id: 'cat_lic', name: 'Software Licences (Perpetual)' },
-        { id: 'cat_furn', name: 'Furniture & Fit-out' }
-      ];
+      { id: 'cat_equip', name: 'Equipment & Hardware' },
+      { id: 'cat_lic', name: 'Software Licences (Perpetual)' },
+      { id: 'cat_furn', name: 'Furniture & Fit-out' }
+    ];
   const childRows: any[] = [];
   for (const category of categories) {
     const catName = String(category.name || '').trim();
@@ -4151,22 +4125,6 @@ function renderByAccountCreditedDebitedHTML() {
     }
   }
 
-  // The displayed rows are calculated from live transactions. Persist the same
-  // calculated values so the Supabase table cannot remain stale after a UI change.
-  const syncKey = JSON.stringify(rawRows.map((row: any) => [
-    row.account_name,
-    String(row.transaction_type || '').toLowerCase(),
-    ...['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec', 'fy_to_date']
-      .map(month => row[month] ?? null)
-  ]));
-  if (typeof window !== 'undefined' && typeof (window as any).__syncByAccountCreditedDebited === 'function') {
-    const previousKey = (window as any).__byAccountCreditedDebitedRenderSyncKey;
-    if (previousKey !== syncKey) {
-      (window as any).__byAccountCreditedDebitedRenderSyncKey = syncKey;
-      void (window as any).__syncByAccountCreditedDebited();
-    }
-  }
-
   // Fetch account names dynamically from Supabase and known accounts
   const normAcc = (s: any) => String(s || '').replace(/[–—]/g, '-').replace(/\s+/g, ' ').trim().toLowerCase();
   const accountSet = new Set<string>();
@@ -4269,10 +4227,10 @@ function renderByAccountCreditedDebitedHTML() {
               </span>
             </td>
             ${CD_MONTHS_CONFIG.map(m => {
-              const val = cRow[m.key];
-              const hasVal = val !== null && val !== undefined && val !== '' && !isNaN(Number(val));
-              const range = getCdDateRange(m.key, S.fy);
-              return `<td class="num cd-cell ${hasVal ? 'hit' : 'zero'}" 
+          const val = cRow[m.key];
+          const hasVal = val !== null && val !== undefined && val !== '' && !isNaN(Number(val));
+          const range = getCdDateRange(m.key, S.fy);
+          return `<td class="num cd-cell ${hasVal ? 'hit' : 'zero'}" 
                 data-act="cd-drill" 
                 data-cd-id="${cRow.id}" 
                 data-cd-col="${m.key}" 
@@ -4283,14 +4241,14 @@ function renderByAccountCreditedDebitedHTML() {
                 data-to="${range.to}" 
                 title="${hasVal ? 'Click to view ' + esc(accName) + ' credited transactions in Ledger • Double-click to edit' : 'Double-click to edit'}" 
                 style="${hasVal ? 'cursor:pointer;' : ''}">${hasVal ? money(Number(val)) : ''}</td>`;
-            }).join('')}
+        }).join('')}
             ${(() => {
-              const fyRangeVal = getCdDateRange('fy_to_date', S.fy);
-              const fyVal = cRow.fy_to_date;
-              const hasFy = fyVal !== null && fyVal !== undefined && fyVal !== '' && !isNaN(Number(fyVal)) && Number(fyVal) !== 0;
-              return `<td class="num tot-c in ${hasFy ? 'hit' : ''}" 
+            const fyRangeVal = getCdDateRange('fy_to_date', S.fy);
+            const fyVal = cRow.fy_to_date;
+            const hasFy = fyVal !== null && fyVal !== undefined && fyVal !== '' && !isNaN(Number(fyVal)) && Number(fyVal) !== 0;
+            return `<td class="num tot-c in ${hasFy ? 'hit' : ''}" 
                 ${hasFy ? `data-act="cd-drill" data-account="${esc(accName)}" data-type="inflow" data-from="${fyRangeVal.from}" data-to="${fyRangeVal.to}" title="Click to view full FY ${esc(accName)} credited transactions in Ledger" style="font-weight:700;cursor:pointer;"` : 'style="font-weight:700;"'}>${formatVal(fyVal)}</td>`;
-            })()}
+          })()}
             <td class="num share"><span class="muted">${formatShare(cRow.shares)}</span></td>
             <td></td>
           </tr>
@@ -4307,10 +4265,10 @@ function renderByAccountCreditedDebitedHTML() {
               </span>
             </td>
             ${CD_MONTHS_CONFIG.map(m => {
-              const val = dRow[m.key];
-              const hasVal = val !== null && val !== undefined && val !== '' && !isNaN(Number(val));
-              const range = getCdDateRange(m.key, S.fy);
-              return `<td class="num cd-cell ${hasVal ? 'hit' : 'zero'}" 
+          const val = dRow[m.key];
+          const hasVal = val !== null && val !== undefined && val !== '' && !isNaN(Number(val));
+          const range = getCdDateRange(m.key, S.fy);
+          return `<td class="num cd-cell ${hasVal ? 'hit' : 'zero'}" 
                 data-act="cd-drill" 
                 data-cd-id="${dRow.id}" 
                 data-cd-col="${m.key}" 
@@ -4321,14 +4279,14 @@ function renderByAccountCreditedDebitedHTML() {
                 data-to="${range.to}" 
                 title="${hasVal ? 'Click to view ' + esc(accName) + ' debited transactions in Ledger • Double-click to edit' : 'Double-click to edit'}" 
                 style="${hasVal ? 'cursor:pointer;' : ''}">${hasVal ? money(Number(val)) : ''}</td>`;
-            }).join('')}
+        }).join('')}
             ${(() => {
-              const fyRangeVal = getCdDateRange('fy_to_date', S.fy);
-              const fyVal = dRow.fy_to_date;
-              const hasFy = fyVal !== null && fyVal !== undefined && fyVal !== '' && !isNaN(Number(fyVal)) && Number(fyVal) !== 0;
-              return `<td class="num tot-c out ${hasFy ? 'hit' : ''}" 
+            const fyRangeVal = getCdDateRange('fy_to_date', S.fy);
+            const fyVal = dRow.fy_to_date;
+            const hasFy = fyVal !== null && fyVal !== undefined && fyVal !== '' && !isNaN(Number(fyVal)) && Number(fyVal) !== 0;
+            return `<td class="num tot-c out ${hasFy ? 'hit' : ''}" 
                 ${hasFy ? `data-act="cd-drill" data-account="${esc(accName)}" data-type="outflow" data-from="${fyRangeVal.from}" data-to="${fyRangeVal.to}" title="Click to view full FY ${esc(accName)} debited transactions in Ledger" style="font-weight:700;cursor:pointer;"` : 'style="font-weight:700;"'}>${formatVal(fyVal)}</td>`;
-            })()}
+          })()}
             <td class="num share"><span class="muted">${formatShare(dRow.shares)}</span></td>
             <td></td>
           </tr>
@@ -4358,52 +4316,52 @@ function renderByAccountCreditedDebitedHTML() {
       <tr class="sec in-sec" style="font-weight:700;border-top:2px solid var(--border);">
         <td class="first" style="font-weight:700;">Total Credited</td>
         ${monthTotCredited.map((v, i) => {
-          const m = CD_MONTHS_CONFIG[i];
-          const hasVal = v > 0;
-          const range = getCdDateRange(m.key, S.fy);
-          return `<td class="num ${hasVal ? 'in hit' : ''}" 
+      const m = CD_MONTHS_CONFIG[i];
+      const hasVal = v > 0;
+      const range = getCdDateRange(m.key, S.fy);
+      return `<td class="num ${hasVal ? 'in hit' : ''}" 
             ${hasVal ? `data-act="cd-drill" data-type="inflow" data-from="${range.from}" data-to="${range.to}" style="cursor:pointer;" title="Click to view all credited transactions in ${m.label}"` : ''}>${hasVal ? money(v) : '–'}</td>`;
-        }).join('')}
+    }).join('')}
         ${(() => {
-          const range = getCdDateRange('fy_to_date', S.fy);
-          const hasVal = fyTotCredited > 0;
-          return `<td class="num tot-c in ${hasVal ? 'hit' : ''}" 
+        const range = getCdDateRange('fy_to_date', S.fy);
+        const hasVal = fyTotCredited > 0;
+        return `<td class="num tot-c in ${hasVal ? 'hit' : ''}" 
             ${hasVal ? `data-act="cd-drill" data-type="inflow" data-from="${range.from}" data-to="${range.to}" style="font-weight:700;cursor:pointer;" title="Click to view all full FY credited transactions"` : 'style="font-weight:700;"'}>${hasVal ? money(fyTotCredited) : '–'}</td>`;
-        })()}
+      })()}
         <td class="num share">100%</td>
         <td></td>
       </tr>
       <tr class="sec out-sec" style="font-weight:700;">
         <td class="first" style="font-weight:700;">Total Debited</td>
         ${monthTotDebited.map((v, i) => {
-          const m = CD_MONTHS_CONFIG[i];
-          const hasVal = v > 0;
-          const range = getCdDateRange(m.key, S.fy);
-          return `<td class="num ${hasVal ? 'out hit' : ''}" 
+        const m = CD_MONTHS_CONFIG[i];
+        const hasVal = v > 0;
+        const range = getCdDateRange(m.key, S.fy);
+        return `<td class="num ${hasVal ? 'out hit' : ''}" 
             ${hasVal ? `data-act="cd-drill" data-type="outflow" data-from="${range.from}" data-to="${range.to}" style="cursor:pointer;" title="Click to view all debited transactions in ${m.label}"` : ''}>${hasVal ? money(v) : '–'}</td>`;
-        }).join('')}
+      }).join('')}
         ${(() => {
-          const range = getCdDateRange('fy_to_date', S.fy);
-          const hasVal = fyTotDebited > 0;
-          return `<td class="num tot-c out ${hasVal ? 'hit' : ''}" 
+        const range = getCdDateRange('fy_to_date', S.fy);
+        const hasVal = fyTotDebited > 0;
+        return `<td class="num tot-c out ${hasVal ? 'hit' : ''}" 
             ${hasVal ? `data-act="cd-drill" data-type="outflow" data-from="${range.from}" data-to="${range.to}" style="font-weight:700;cursor:pointer;" title="Click to view all full FY debited transactions"` : 'style="font-weight:700;"'}>${hasVal ? money(fyTotDebited) : '–'}</td>`;
-        })()}
+      })()}
         <td class="num share">100%</td>
         <td></td>
       </tr>
       <tr class="net" style="font-weight:700;">
         <td class="first" style="font-weight:700;">Net (Credited – Debited)</td>
         ${netCashByMonth.map((v, i) => {
-          const m = CD_MONTHS_CONFIG[i];
-          const range = getCdDateRange(m.key, S.fy);
-          return `<td class="num ${v >= 0 ? 'in' : 'out'} hit" 
+        const m = CD_MONTHS_CONFIG[i];
+        const range = getCdDateRange(m.key, S.fy);
+        return `<td class="num ${v >= 0 ? 'in' : 'out'} hit" 
             data-act="cd-drill" data-type="" data-from="${range.from}" data-to="${range.to}" style="cursor:pointer;" title="Click to view all transactions in ${m.label}">${money(v, { sign: true })}</td>`;
-        }).join('')}
+      }).join('')}
         ${(() => {
-          const range = getCdDateRange('fy_to_date', S.fy);
-          return `<td class="num tot-c ${netFy >= 0 ? 'in' : 'out'} hit" 
+        const range = getCdDateRange('fy_to_date', S.fy);
+        return `<td class="num tot-c ${netFy >= 0 ? 'in' : 'out'} hit" 
             data-act="cd-drill" data-type="" data-from="${range.from}" data-to="${range.to}" style="font-weight:700;cursor:pointer;" title="Click to view all full FY transactions">${money(netFy, { sign: true })}</td>`;
-        })()}
+      })()}
         <td></td>
         <td></td>
       </tr>
@@ -4902,14 +4860,30 @@ PAGES.cashflow = {
       label: 'Closing balance by account',
       vals: periods.map(() => 0),
       children: api.list('accounts').map(a => {
+        const overrides = (a as any).monthlyBalances || (Store.data?.account_monthly_balances && Store.data.account_monthly_balances[String(a.id)]);
         return {
           key: scope + 'acc:' + a.id,
           id: a.id,
           label: a.name,
-          // Closing balances must come from live entries. Cached monthly values
-          // can otherwise hide a transfer and leave the old source/destination
-          // balances visible after the transfer is saved.
-          vals: periods.map((p: any) => Calc.balance(a.id, p.to < TODAY ? p.to : TODAY)),
+          vals: periods.map((p: any, i: number) => {
+            const currentMonth = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'][new Date().getMonth()];
+            const monthBalance = a.balanceByMonth?.[currentMonth];
+            if (p.cur && monthBalance != null && monthBalance !== '') {
+              return Number(monthBalance) || 0;
+            }
+            if (p.future || (p.months?.[0] && p.months[0] < ymOf(TODAY))) return null;
+            const mKey = p.months?.[0] || p.label || '';
+            const colKey = M_COL_MAP[String(p.months?.[0] || '').slice(5, 7)] || '';
+            if (overrides) {
+              if (mKey && overrides[mKey] !== undefined && overrides[mKey] !== null && overrides[mKey] !== '' && !isNaN(Number(overrides[mKey]))) {
+                return Number(overrides[mKey]);
+              }
+              if (colKey && overrides[colKey] !== undefined && overrides[colKey] !== null && overrides[colKey] !== '' && !isNaN(Number(overrides[colKey]))) {
+                return Number(overrides[colKey]);
+              }
+            }
+            return Calc.balance(a.id, p.to < TODAY ? p.to : TODAY);
+          }),
           bal: true
         };
       })
@@ -4977,15 +4951,17 @@ PAGES.cashflow = {
     });
     const opening = valuesFromStatement('Opening Balance', computedOpening);
     const closing = valuesFromStatement('Closing Balance', computedClosing).map((computedVal, index) => {
+      const period = periods[index] as any;
+      if (!period?.cur) return null;
       const hasOverrides = accNode.children.some((c: any) => {
         const acc = api.get('accounts', c.id);
-        const p: any = periods[index];
+        const p: any = period;
         const mKey = p?.months?.[0] || p?.label || '';
         const colKey = M_COL_MAP[String(p?.months?.[0] || '').slice(5, 7)] || '';
         const ovr = (acc as any)?.monthlyBalances || (Store.data?.account_monthly_balances && Store.data.account_monthly_balances[String(c.id)]);
         return ovr && (ovr[mKey] !== undefined || (colKey && ovr[colKey] !== undefined));
       });
-      if (hasOverrides) {
+      if (hasOverrides || period?.cur) {
         return sum(accNode.children, (c: any) => c.vals[index]);
       }
       return computedVal;
@@ -5000,15 +4976,15 @@ PAGES.cashflow = {
         tree.outflow.map((node: any) => [normalizeStatementLabel(node.label), node])
       );
       (window as any).__cashflowOutflowSummaryUiRows = statementLabels.map(label => {
-          const node = outflowSummaryByLabel.get(normalizeStatementLabel(label));
-          const row: Record<string, any> = { category_name: label };
-          periods.forEach((period: any, index: number) => {
-            if (period.months.length !== 1) return;
-            const column = M_COL_MAP[period.months[0].slice(5, 7)];
-            if (column) row[column] = Number(node?.vals[index] || 0);
-          });
-          return row;
+        const node = outflowSummaryByLabel.get(normalizeStatementLabel(label));
+        const row: Record<string, any> = { category_name: label };
+        periods.forEach((period: any, index: number) => {
+          if (period.months.length !== 1) return;
+          const column = M_COL_MAP[period.months[0].slice(5, 7)];
+          if (column) row[column] = Number(node?.vals[index] || 0);
         });
+        return row;
+      });
 
       const statementMonthRows = [
         { category_name: 'Opening Balance', values: opening, fy_to_date: null, shares: null },
@@ -5239,12 +5215,17 @@ PAGES.cashflow = {
       return `<td class="${cellClass}" ${v && n.drill ? drillAttr(type, n.drill, p.from, p.to) : ''}>${v ? money(v) : '–'}</td>`;
     }).join('')
       + `<td class="num tot-c" ${n.drill ? drillAttr(type, n.drill, fyF, lastTo) : ''}>${money(sum(n.vals))}</td><td class="num share"><span class="${depth ? 'faint' : 'muted'}">${fmtPct(pct(sum(n.vals), base))}</span></td>`;
-    const balCells = vals => periods.map((p, i) => `<td class="num ${p.cur ? 'cur' : ''} ${vals[i] < 0 ? 'out' : ''}">${money(vals[i])}</td>`).join('') + '<td class="num tot-c"></td><td></td>';
+    const balCells = vals => periods.map((p, i) => {
+      const val = vals[i];
+      const hasValue = val !== null && val !== undefined && !isNaN(Number(val));
+      return `<td class="num ${p.cur ? 'cur' : ''} ${hasValue && Number(val) < 0 ? 'out' : ''}">${hasValue ? money(val) : '–'}</td>`;
+    }).join('') + '<td class="num tot-c"></td><td></td>';
     const accBalCells = (accountNode: any) => {
       const latestVal = accountNode.vals && accountNode.vals.length ? accountNode.vals[accountNode.vals.length - 1] : 0;
       return periods.map((p: any, i: number) => {
         const val = accountNode.vals[i];
-        const numVal = (val !== null && val !== undefined && !isNaN(Number(val))) ? Number(val) : 0;
+        const hasValue = val !== null && val !== undefined && !isNaN(Number(val));
+        const numVal = hasValue ? Number(val) : 0;
         const mKey = p.months?.[0] || p.label || '';
         const mCol = M_COL_MAP[String(p.months?.[0] || '').slice(5, 7)] || '';
         return `<td class="num acc-bal-cell ${p.cur ? 'cur' : ''} ${numVal < 0 ? 'out' : ''}"
@@ -5256,7 +5237,7 @@ PAGES.cashflow = {
           data-period-label="${esc(p.label)}"
           data-val="${numVal}"
           title="Double-click to edit ${esc(accountNode.label)} balance (${esc(p.label)})"
-          style="cursor:pointer;">${money(numVal)}</td>`;
+          style="cursor:pointer;">${hasValue ? money(numVal) : '–'}</td>`;
       }).join('') + `<td class="num tot-c ${latestVal < 0 ? 'out' : ''}">${money(latestVal)}</td><td class="num share"></td>`;
     };
     const secRow = (label, vals, total, cls) => `<tr class="sec ${cls}"><td>${label}</td>${vals.map((v, i) => `<td class="num ${periods[i].cur ? 'cur' : ''}">${money(v)}</td>`).join('')}<td class="num tot-c">${money(total)}</td><td class="num share">${fmtPct(total > 0 ? 100 : 0)}</td></tr>`;
@@ -6627,32 +6608,6 @@ PAGES.recurring = {
 
 /* ============================ MASTERS ============================ */
 const MASTER_TABS = [['client', 'Clients'], ['vendor', 'Vendors'], ['employee', 'Employees'], ['other', 'Other parties'], ['projects', 'Projects'], ['departments', 'Departments'], ['categories', 'Categories'], ['accounts', 'Bank accounts']];
-
-/** Persist the same month-end account balances that are shown in Masters. */
-function syncDisplayedAccountBalances() {
-  if (typeof window === 'undefined' || typeof (window as any).__syncByAccountTransfer !== 'function') return;
-  const periods = fyPeriods(S.fy, 'monthly');
-  const monthName: Record<string, string> = {
-    '01': 'jan', '02': 'feb', '03': 'mar', '04': 'apr', '05': 'may', '06': 'jun',
-    '07': 'jul', '08': 'aug', '09': 'sep', '10': 'oct', '11': 'nov', '12': 'dec'
-  };
-  const rows = api.list('accounts').map((account: any) => {
-    const values: Record<string, number | null> = {
-      jan: null, feb: null, mar: null, apr: null, may: null, jun: null,
-      jul: null, aug: null, sep: null, oct: null, nov: null, dec: null
-    };
-    periods.forEach((period: any) => {
-      const month = monthName[String(period.to || '').slice(5, 7)];
-      if (month) values[month] = Calc.balance(account.id, period.to < TODAY ? period.to : TODAY);
-    });
-    const latestValue = periods.length
-      ? Calc.balance(account.id, periods[periods.length - 1].to < TODAY ? periods[periods.length - 1].to : TODAY)
-      : Calc.balance(account.id, TODAY);
-    return { bank_name: account.name, ...values, fy_to_date: latestValue, shares: null };
-  });
-  void (window as any).__syncByAccountTransfer(rows);
-}
-
 function masterDef(tab) {
   const kinds = ['client', 'vendor', 'employee', 'other'];
   if (kinds.includes(tab)) return {
@@ -6758,10 +6713,16 @@ function masterDef(tab) {
       col: 'accounts', filter: () => true, perm: 'account', usage: a => Calc.live().filter(e => e.accountId === a.id || e.toAccountId === a.id),
       fields: [['name', 'Account name *', 'text', { req: 1, span: 2 }], ['type', 'Type', 'select', { options: () => Object.entries(ACCOUNT_TYPES) }], ['number', 'Account no. (masked)', 'text'], ['openingBalance', 'Opening balance (₹)', 'number', { hint: () => 'As of ' + fmtDate(Store.data.settings.openingDate) }]],
       defaults: { type: 'bank', openingBalance: 0 },
-      cols: [['Account', a => `<div class="cell-main">${esc(a.name)}</div><div class="cell-sub">${esc(a.number || '')}</div>`], ['Type', a => esc(ACCOUNT_TYPES[a.type])], ['Opening', a => `<span class="num">${money(a.openingBalance)}</span>`], ['Balance today', a => {
-        const balance = Calc.balance(a.id, TODAY);
-        return `<button type="button" class="num ${balance < 0 ? 'out' : ''}" data-act="ledger-acc" data-id="${esc(a.id)}" aria-label="View transactions for ${esc(a.name)}" title="View transactions for ${esc(a.name)}" style="border:0;background:none;padding:0;cursor:pointer;font:inherit;font-weight:600">${money(balance)}</button>`;
-      }]]
+      cols: [
+        ['Account', a => `<div class="cell-main">${esc(a.name)}</div><div class="cell-sub">${esc(a.number || '')}</div>`],
+        ['Type', a => esc(ACCOUNT_TYPES[a.type])],
+        ['Opening', a => `<span class="num">${money(a.openingBalance)}</span>`],
+        ['Balance today', a => {
+          const month = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'][new Date().getMonth()];
+          const monthBalance = a.balanceByMonth?.[month] ?? null;
+          return `<input class="input num sm-in" data-account-balance-today="${esc(a.id)}" type="number" step="0.01" value="${monthBalance ?? ''}" aria-label="Balance today for ${esc(a.name)}">`;
+        }]
+      ]
     },
   }[tab];
 }
@@ -6769,7 +6730,6 @@ const permKey = (perm, act) => ['party', 'project'].includes(perm) ? perm + '.' 
 PAGES.masters = {
   title: 'Masters',
   render() {
-    syncDisplayedAccountBalances();
     const tab = S.master, def = masterDef(tab);
     const recs = api.list(def.col).filter(def.filter).slice().sort((a, b) => (b.active - a.active) || String(a.code || a.name).localeCompare(String(b.code || b.name)));
     const canAdd = api.can(permKey(def.perm, 'create'));
@@ -7447,18 +7407,9 @@ const ACT = {
       const a = api.get('accounts', el.dataset.id);
       if (!a) return;
       if (!await confirmBox({ title: 'Delete ' + a.name + '?', body: 'Are you sure you want to delete this bank account from the database?', ok: 'Delete' })) return;
-      try {
-        if (typeof window !== 'undefined' && typeof (window as any).__supabaseDeleteBankAccount === 'function') {
-          const sbId = a.supabase_id || (!isNaN(Number(a.id)) ? Number(a.id) : null);
-          const deleted = await (window as any).__supabaseDeleteBankAccount(sbId || a.name);
-          if (!deleted) {
-            toast('Bank account was not deleted from Supabase.', 'error');
-            return;
-          }
-        }
-      } catch (err: any) {
-        toast(err?.message || 'Bank account could not be deleted.', 'error');
-        return;
+      if (typeof window !== 'undefined' && typeof (window as any).__supabaseDeleteBankAccount === 'function') {
+        const sbId = a.supabase_id || (!isNaN(Number(a.id)) ? Number(a.id) : null);
+        await (window as any).__supabaseDeleteBankAccount(sbId || a.name);
       }
       const idx = Store.data.accounts.findIndex(x => x.id === a.id);
       if (idx >= 0) Store.data.accounts.splice(idx, 1);
@@ -7508,8 +7459,8 @@ const ACT = {
     let accountId = '';
     if (accountName) {
       const accList = Store.data?.accounts || [];
-      const found = accList.find((a: any) => 
-        a.name === accountName || 
+      const found = accList.find((a: any) =>
+        a.name === accountName ||
         String(a.name || '').toLowerCase().replace(/[-–—]/g, '-').trim() === accountName.toLowerCase().replace(/[-–—]/g, '-').trim()
       );
       if (found) accountId = found.id;
@@ -8141,18 +8092,24 @@ PAGES.orders = {
       && (!q || [x.o.orderNo, x.o.scope, nameOf('parties', x.o.clientId), nameOf('projects', x.o.projectId)].join(' ').toLowerCase().includes(q)));
     rows.sort((a, b) => b.o.date.localeCompare(a.o.date));
     const T = k => sum(rows, x => k === 'value' ? x.o.taxable : x[k]);
+    const canDeleteOrders = api.can('order.delete');
+    const ordersWithPIs = new Set(api.list('pis').map(p => p.orderId));
+    const deletableRows = rows.filter(x => !ordersWithPIs.has(x.o.id));
+    const deleteActionColumn = canDeleteOrders
+      ? `<th aria-label="Actions"></th>`
+      : '';
     return `<div class="toolbar">
       <div><div class="lbl" style="margin-bottom:5px">Show</div><div class="seg">${[['active', 'Active'], ['fy', fyLabel(S.fy)], ['all', 'All']].map(([v, l]) => `<button class="${F.scope === v ? 'on' : ''}" data-act="ord-set" data-k="scope" data-v="${v}">${l}</button>`).join('')}</div></div>
       <div class="field" style="flex:2;min-width:200px"><label>Search</label><input class="input" data-inp="oq" value="${esc(F.q)}" placeholder="Order no., project, client…"></div>
       <div class="field"><label>Client</label><select class="select" data-of="clientId">${partyOptions('client', F.clientId, 'All clients')}</select></div>
       <div class="field"><label>Department</label><select class="select" data-of="departmentId">${deptOptions(F.departmentId, 'All departments')}</select></div>
-      <span class="spacer"></span>${api.can('order.create') ? `<button class="btn btn-gold" data-act="new-order">${icon('plus')} New order</button>` : ''}</div>
+      <span class="spacer"></span>${canDeleteOrders && rows.length ? `<button class="btn btn-danger" data-act="delete-all-orders" data-order-ids="${esc(JSON.stringify(rows.map(x => x.o.id)))}" ${deletableRows.length ? '' : 'disabled title="Orders with linked PIs cannot be deleted; cancel them instead."'}>${icon('trash')} Delete all shown</button>` : ''}${api.can('order.create') ? `<button class="btn btn-gold" data-act="new-order">${icon('plus')} New order</button>` : ''}</div>
       <div class="card" id="ordResults"><div class="summary-strip"><div><div class="l">Orders</div><div class="v">${rows.length}</div></div><div><div class="l">Order value</div><div class="v">${money(T('value'))}</div></div><div><div class="l">Invoiced</div><div class="v">${money(T('invoiced'))}</div></div><div><div class="l">Received</div><div class="v in">${money(T('received'))}</div></div><div><div class="l">To invoice</div><div class="v">${money(T('toInvoice'))}</div></div></div>
-      <div class="tbl-wrap"><table class="tbl"><thead><tr><th>Order</th><th>Date</th><th>Client · project</th><th>Department</th><th class="num">Order value</th><th style="width:150px">Invoiced</th><th class="num">Received</th><th class="num">To invoice</th><th>Status</th></tr></thead><tbody>
+      <div class="tbl-wrap"><table class="tbl"><thead><tr><th>Order</th><th>Date</th><th>Client · project</th><th>Department</th><th class="num">Order value</th><th style="width:150px">Invoiced</th><th class="num">Received</th><th class="num">To invoice</th><th>Status</th>${deleteActionColumn}</tr></thead><tbody>
       ${rows.map(x => `<tr class="click" data-act="open-order" data-id="${x.o.id}"><td><div class="cell-main">${esc(x.o.orderNo)}</div><div class="cell-sub">${esc(x.o.type)}${(x.o.amendments || []).length ? ' · amended' : ''}</div></td><td class="nowrap">${fmtDate(x.o.date)}</td>
         <td style="max-width:260px"><div>${esc(nameOf('parties', x.o.clientId))}</div><div class="cell-sub" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(nameOf('projects', x.o.projectId))}</div></td><td>${depNames(x.o)}</td>
         <td class="num">${money(x.o.taxable)}</td><td><div class="row" style="gap:6px;flex-wrap:nowrap">${bar(x.pct, 'in')}<span class="num muted" style="font-size:11.5px;min-width:34px">${Math.round(x.pct)}%</span></div><div class="cell-sub num">${money(x.invoiced)} · ${x.pis.length} PI${x.pis.length === 1 ? '' : 's'}</div></td>
-        <td class="num in">${x.received ? money(x.received) : '–'}</td><td class="num" style="font-weight:600">${x.toInvoice ? money(x.toInvoice) : '–'}</td><td>${orderStatusChip(x.status)}${x.outstanding > 0 ? `<div class="cell-sub">${money(x.outstanding)} unpaid</div>` : ''}</td></tr>`).join('') || '<tr><td colspan="9"><div class="empty"><b>No orders here</b>Change the filter or record a new order.</div></td></tr>'}
+        <td class="num in">${x.received ? money(x.received) : '–'}</td><td class="num" style="font-weight:600">${x.toInvoice ? money(x.toInvoice) : '–'}</td><td>${orderStatusChip(x.status)}${x.outstanding > 0 ? `<div class="cell-sub">${money(x.outstanding)} unpaid</div>` : ''}</td>${canDeleteOrders ? `<td><button type="button" class="icon-btn xs" title="${ordersWithPIs.has(x.o.id) ? 'Cannot delete an order with linked PIs; cancel it instead.' : 'Delete order'}" aria-label="Delete order" ${ordersWithPIs.has(x.o.id) ? 'disabled' : `data-act="del-rec" data-col="orders" data-id="${esc(x.o.id)}"`}>${icon('trash')}</button></td>` : ''}</tr>`).join('') || `<tr><td colspan="${canDeleteOrders ? 10 : 9}"><div class="empty"><b>No orders here</b>Change the filter or record a new order.</div></td></tr>`}
       </tbody></table></div></div><div class="muted" style="font-size:12px;margin-top:10px">Values are pre-GST. "Active" shows orders still to be invoiced, plus fully invoiced orders with unpaid PIs.</div>`;
   },
 };
@@ -8168,18 +8125,24 @@ PAGES.pis = {
       && (!q || [x.p.piNo, x.p.milestone, x.p.taxInvoiceNo, nameOf('parties', x.p.clientId), nameOf('projects', x.p.projectId), x.o ? x.o.orderNo : ''].join(' ').toLowerCase().includes(q)));
     rows.sort((a, b) => F.scope === 'unpaid' || F.scope === 'overdue' ? (b.overdueDays - a.overdueDays || a.p.dueDate.localeCompare(b.p.dueDate)) : b.p.date.localeCompare(a.p.date));
     const age = Sales.ageing();
+    const canDeletePIs = api.can('pi.delete');
+    const pisWithReceipts = new Set(Calc.live().filter(e => e.piId).map(e => e.piId));
+    const deletableRows = rows.filter(x => !pisWithReceipts.has(x.p.id));
+    const deleteActionColumn = canDeletePIs
+      ? `<th aria-label="Actions"></th>`
+      : '';
     return `<div class="ageing" style="margin-bottom:16px">${age.map(a => `<div class="age card ${a.k}" style="padding:10px 14px"><div class="l">${a.l}</div><div class="v">${money(a.amt)}</div><div class="s">${a.n} PI${a.n === 1 ? '' : 's'}</div></div>`).join('')}</div>
       <div class="toolbar">
       <div><div class="lbl" style="margin-bottom:5px">Show</div><div class="seg">${[['unpaid', 'Unpaid'], ['overdue', 'Overdue'], ['fy', fyLabel(S.fy)], ['all', 'All']].map(([v, l]) => `<button class="${F.scope === v ? 'on' : ''}" data-act="pi-set" data-k="scope" data-v="${v}">${l}</button>`).join('')}</div></div>
       <div class="field" style="flex:2;min-width:200px"><label>Search</label><input class="input" data-inp="pq" value="${esc(F.q)}" placeholder="PI no., tax invoice, client, order…"></div>
       <div class="field"><label>Client</label><select class="select" data-pf="clientId">${partyOptions('client', F.clientId, 'All clients')}</select></div>
       <div class="field"><label>Department</label><select class="select" data-pf="departmentId">${deptOptions(F.departmentId, 'All departments')}</select></div>
-      <span class="spacer"></span>${api.can('pi.create') ? `<button class="btn btn-gold" data-act="new-pi">${icon('plus')} New PI</button>` : ''}</div>
+      <span class="spacer"></span>${canDeletePIs && rows.length ? `<button class="btn btn-danger" data-act="delete-all-pis" data-pi-ids="${esc(JSON.stringify(rows.map(x => x.p.id)))}" ${deletableRows.length ? '' : 'disabled title="PIs with linked receipts cannot be deleted."'}>${icon('trash')} Delete all shown</button>` : ''}${api.can('pi.create') ? `<button class="btn btn-gold" data-act="new-pi">${icon('plus')} New PI</button>` : ''}</div>
       <div class="card"><div class="summary-strip"><div><div class="l">PIs</div><div class="v">${rows.length}</div></div><div><div class="l">Value (pre-GST)</div><div class="v">${money(sum(rows, x => x.p.status === 'cancelled' ? 0 : x.p.taxable))}</div></div><div><div class="l">Total incl. GST</div><div class="v">${money(sum(rows, x => x.p.status === 'cancelled' ? 0 : x.p.total))}</div></div><div><div class="l">Received</div><div class="v in">${money(sum(rows, x => x.gross))}</div></div><div><div class="l">Outstanding</div><div class="v out">${money(sum(rows, x => x.outstanding))}</div></div></div>
-      <div class="tbl-wrap"><table class="tbl"><thead><tr><th>PI no.</th><th>Date</th><th>Client · order</th><th>Milestone</th><th class="num">Pre-GST</th><th class="num">Total incl. GST</th><th class="num">Received</th><th class="num">Outstanding</th><th>Due</th><th>Status</th></tr></thead><tbody>
+      <div class="tbl-wrap"><table class="tbl"><thead><tr><th>PI no.</th><th>Date</th><th>Client · order</th><th>Milestone</th><th class="num">Pre-GST</th><th class="num">Total incl. GST</th><th class="num">Received</th><th class="num">Outstanding</th><th>Due</th><th>Status</th>${deleteActionColumn}</tr></thead><tbody>
       ${rows.map(x => `<tr class="click" data-act="open-pi" data-id="${x.p.id}"><td><div class="cell-main mono" style="font-size:12.5px">${esc(x.p.piNo)}</div>${x.p.taxInvoiceNo ? `<div class="cell-sub">TI ${esc(x.p.taxInvoiceNo)}</div>` : ''}</td><td class="nowrap">${fmtDate(x.p.date)}</td>
         <td style="max-width:240px"><div>${esc(nameOf('parties', x.p.clientId))}</div><div class="cell-sub" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(x.o ? x.o.orderNo : '')} · ${esc(nameOf('projects', x.p.projectId))}</div></td><td style="max-width:200px">${esc(x.p.milestone)}</td>
-        <td class="num">${money(x.p.taxable)}</td><td class="num">${money(x.p.total)}</td><td class="num in">${x.gross ? money(x.gross) : '–'}</td><td class="num" style="font-weight:600">${x.outstanding ? money(x.outstanding) : '–'}</td><td class="nowrap">${fmtDate(x.p.dueDate)}</td><td class="nowrap">${piStatusChip(x)}</td></tr>`).join('') || '<tr><td colspan="10"><div class="empty"><b>No PIs here</b>Nothing matches this filter.</div></td></tr>'}
+        <td class="num">${money(x.p.taxable)}</td><td class="num">${money(x.p.total)}</td><td class="num in">${x.gross ? money(x.gross) : '–'}</td><td class="num" style="font-weight:600">${x.outstanding ? money(x.outstanding) : '–'}</td><td class="nowrap">${fmtDate(x.p.dueDate)}</td><td class="nowrap">${piStatusChip(x)}</td>${canDeletePIs ? `<td><button type="button" class="icon-btn xs" title="${pisWithReceipts.has(x.p.id) ? 'Cannot delete a PI with linked receipts.' : 'Delete PI'}" aria-label="Delete PI" ${pisWithReceipts.has(x.p.id) ? 'disabled' : `data-act="del-rec" data-col="pis" data-id="${esc(x.p.id)}"`}>${icon('trash')}</button></td>` : ''}</tr>`).join('') || `<tr><td colspan="${canDeletePIs ? 11 : 10}"><div class="empty"><b>No PIs here</b>Nothing matches this filter.</div></td></tr>`}
       </tbody></table></div></div><div class="muted" style="font-size:12px;margin-top:10px">Received counts the gross value settled by linked receipts (taxable + GST); TDS the client deducts counts as settled. Link a receipt to its PI from the receipt form, or use “Record receipt” on the PI.</div>`;
   },
 };
@@ -8202,6 +8165,7 @@ const kvRow = (k, v) => v == null || v === '' ? '' : `<dt>${k}</dt><dd>${v}</dd>
 
 function openOrder(id) {
   const o = api.get('orders', id); if (!o) return; const st = Sales.orderState(o);
+  const hasLinkedPIs = api.list('pis').some(p => p.orderId === o.id);
   const termRows = (o.terms || []).map((t, i) => { const amt = o.taxable * t.pct / 100; const raised = st.pis.filter(x => (x.pi.milestone || '').startsWith(t.label)); return `<tr><td>${esc(t.label)}</td><td class="num">${(+t.pct).toFixed(+t.pct % 1 ? 2 : 0)}%</td><td class="num">${money(amt)}</td><td>${raised.length ? raised.map(x => `<a href="#" data-act="open-pi" data-id="${x.pi.id}">${esc(x.pi.piNo.split('/').pop())}</a>`).join(', ') : '<span class="faint">Not raised</span>'}</td></tr>`; }).join('');
   const head = `<div class="drawer-h"><div class="type-ic inflow">${icon('file')}</div><div style="flex:1;min-width:0"><div style="font:600 16px var(--f-head)">${esc(nameOf('projects', o.projectId))}</div><div class="muted" style="font-size:12.5px">${esc(ORDER_TYPES[o.type])} ${esc(o.orderNo)} · ${fmtDate(o.date)} · ${esc(nameOf('parties', o.clientId))}</div>
     <div class="num" style="font-size:22px;font-weight:600;margin-top:6px">${money(o.taxable)} <span class="muted" style="font-size:13px;font-weight:400">pre-GST</span></div><div class="row" style="gap:6px;margin-top:6px">${orderStatusChip(st.status)}</div></div><button class="icon-btn" data-act="close-drawer">${icon('x')}</button></div>`;
@@ -8217,7 +8181,7 @@ function openOrder(id) {
   const active = !['cancelled', 'closed'].includes(st.status);
   const foot = `${active && api.can('pi.create') && st.toInvoice > 0 ? `<button class="btn btn-gold" data-act="new-pi" data-order="${o.id}">${icon('plus')} Raise PI</button>` : ''}${api.can('order.edit') && st.status !== 'cancelled' ? `<button class="btn" data-act="edit-order" data-id="${o.id}">${icon('edit')} Edit / amend</button>` : ''}<span class="spacer"></span>
     ${api.can('order.cancel') ? (active ? `<button class="btn btn-sm" data-act="order-status" data-id="${o.id}" data-v="closed">Close</button><button class="btn btn-sm btn-danger" data-act="order-status" data-id="${o.id}" data-v="cancelled">Cancel order</button>` : `<button class="btn btn-sm" data-act="order-status" data-id="${o.id}" data-v="active">Reopen</button>`) : ''}
-    ${api.can('order.delete') && !st.pis.length ? `<button class="btn btn-sm btn-danger" data-act="del-rec" data-col="orders" data-id="${o.id}">${icon('trash')}</button>` : ''}`;
+    ${api.can('order.delete') && !hasLinkedPIs ? `<button class="btn btn-sm btn-danger" data-act="del-rec" data-col="orders" data-id="${o.id}">${icon('trash')}</button>` : ''}`;
   drawerShell(head, body, foot); loadThumbs(o.attachments);
 }
 function openPI(id) {
@@ -8574,6 +8538,96 @@ Object.assign(ACT, {
     if (!await confirmBox({ title: { cancelled: 'Cancel order ', closed: 'Close order ', active: 'Reopen order ' }[v] + o.orderNo + '?', body: msg, ok: { cancelled: 'Cancel order', closed: 'Close order', active: 'Reopen' }[v], danger: v === 'cancelled' })) return;
     try { await api.setOrderStatus(o.id, v); toast('Order updated'); afterWrite(); } catch (err) { toast(err.message, 'error'); }
   },
+  'delete-all-orders': async el => {
+    if (!api.can('order.delete')) return toast('Not allowed for your role', 'error');
+    let orderIds;
+    try {
+      orderIds = JSON.parse(el.dataset.orderIds || '[]');
+      if (!Array.isArray(orderIds)) throw new Error('Invalid order list');
+    } catch (err) {
+      return toast('Could not read the displayed orders for deletion.', 'error');
+    }
+
+    const displayedOrders = orderIds.map(id => api.get('orders', id)).filter(o => o && !o.deleted);
+    const ordersWithPIs = new Set(api.list('pis').map(p => p.orderId));
+    const deletableOrders = displayedOrders.filter(o => !ordersWithPIs.has(o.id));
+    const skippedCount = displayedOrders.length - deletableOrders.length;
+    if (!deletableOrders.length) return toast('None of the displayed orders can be deleted. Orders with PIs must be cancelled instead.', 'error');
+
+    const skippedMessage = skippedCount
+      ? `<br><br><b>${skippedCount}</b> order${skippedCount === 1 ? '' : 's'} with linked PIs will be skipped. Cancel those orders instead.`
+      : '';
+    if (!await confirmBox({
+      title: `Delete ${deletableOrders.length} displayed order${deletableOrders.length === 1 ? '' : 's'}?`,
+      body: `These orders will be removed from the order list. The audit log keeps a record of each deletion.${skippedMessage}`,
+      ok: 'Delete all',
+      danger: true
+    })) return;
+
+    el.disabled = true;
+    let deletedCount = 0;
+    const failures: string[] = [];
+    for (const order of deletableOrders) {
+      try {
+        await api.removeRecord('orders', order.id);
+        deletedCount += 1;
+      } catch (err) {
+        failures.push(`${order.orderNo}: ${err instanceof Error ? err.message : 'unknown error'}`);
+      }
+    }
+
+    if (failures.length) {
+      toast(`Deleted ${deletedCount}; could not delete ${failures.length}: ${failures.join('; ')}`, 'error');
+    } else {
+      toast(`Deleted ${deletedCount} order${deletedCount === 1 ? '' : 's'}${skippedCount ? `; skipped ${skippedCount} with linked PIs` : ''}`);
+    }
+    afterWrite();
+  },
+  'delete-all-pis': async el => {
+    if (!api.can('pi.delete')) return toast('Not allowed for your role', 'error');
+    let piIds;
+    try {
+      piIds = JSON.parse(el.dataset.piIds || '[]');
+      if (!Array.isArray(piIds)) throw new Error('Invalid PI list');
+    } catch (err) {
+      return toast('Could not read the displayed PIs for deletion.', 'error');
+    }
+
+    const displayedPIs = piIds.map(id => api.get('pis', id)).filter(p => p && !p.deleted);
+    const pisWithReceipts = new Set(Calc.live().filter(e => e.piId).map(e => e.piId));
+    const deletablePIs = displayedPIs.filter(p => !pisWithReceipts.has(p.id));
+    const skippedCount = displayedPIs.length - deletablePIs.length;
+    if (!deletablePIs.length) return toast('None of the displayed PIs can be deleted because they have linked receipts.', 'error');
+
+    const skippedMessage = skippedCount
+      ? `<br><br><b>${skippedCount}</b> PI${skippedCount === 1 ? '' : 's'} with linked receipts will be skipped.`
+      : '';
+    if (!await confirmBox({
+      title: `Delete ${deletablePIs.length} displayed PI${deletablePIs.length === 1 ? '' : 's'}?`,
+      body: `These PIs will be removed from the PI list. The audit log keeps a record of each deletion.${skippedMessage}`,
+      ok: 'Delete all',
+      danger: true
+    })) return;
+
+    el.disabled = true;
+    let deletedCount = 0;
+    const failures: string[] = [];
+    for (const pi of deletablePIs) {
+      try {
+        await api.removeRecord('pis', pi.id);
+        deletedCount += 1;
+      } catch (err) {
+        failures.push(`${pi.piNo}: ${err instanceof Error ? err.message : 'unknown error'}`);
+      }
+    }
+
+    if (failures.length) {
+      toast(`Deleted ${deletedCount}; could not delete ${failures.length}: ${failures.join('; ')}`, 'error');
+    } else {
+      toast(`Deleted ${deletedCount} PI${deletedCount === 1 ? '' : 's'}${skippedCount ? `; skipped ${skippedCount} with linked receipts` : ''}`);
+    }
+    afterWrite();
+  },
   'pi-status': async el => {
     const p = api.get('pis', el.dataset.id), v = el.dataset.v;
     if (!await confirmBox({ title: (v === 'cancelled' ? 'Cancel ' : 'Reinstate ') + p.piNo + '?', body: v === 'cancelled' ? 'A cancelled PI no longer counts as revenue or as outstanding. The number stays used.' : 'The PI counts again as revenue and outstanding.', ok: v === 'cancelled' ? 'Cancel PI' : 'Reinstate', danger: v === 'cancelled' })) return;
@@ -8679,9 +8733,12 @@ async function finalizeEmail(E, { entity, entityId, docs = [] }) {
   const metas = [];
   for (const fl of E.files) { const id = uid('f'); const meta = { id, name: fl.name, type: fl.type, size: fl.size }; await FileStore.put({ ...meta, blob: fl }); metas.push(meta); }
   const p = api.get('parties', E.partyId);
-  if (p && E.saveNew) { const saved = partyEmails(p); const add = E.to.filter(x => !saved.includes(x)); if (add.length && api.can('party.edit')) {
-    const contacts = [...partyContacts(p), ...add.map((x, i) => ({ id: uid('ct'), name: '', designation: '', email: x, phone: '', whatsapp: false, tags: partyContacts(p).length || i ? ['projects'] : ['accounts'] }))];
-    await api.update('parties', p.id, { contacts, email: [...saved, ...add].join(', ') }, { summary: 'Email added for ' + p.name }); } }
+  if (p && E.saveNew) {
+    const saved = partyEmails(p); const add = E.to.filter(x => !saved.includes(x)); if (add.length && api.can('party.edit')) {
+      const contacts = [...partyContacts(p), ...add.map((x, i) => ({ id: uid('ct'), name: '', designation: '', email: x, phone: '', whatsapp: false, tags: partyContacts(p).length || i ? ['projects'] : ['accounts'] }))];
+      await api.update('parties', p.id, { contacts, email: [...saved, ...add].join(', ') }, { summary: 'Email added for ' + p.name });
+    }
+  }
   return api.queueEmail({ kind: E.kind, entity, entityId, partyId: E.partyId, to: E.to, cc: splitEmails(E.cc), subject: E.subject, body: E.body, attachments: [...(E.attachDocs ? docs : []), ...metas] });
 }
 
@@ -8752,7 +8809,7 @@ function viewEmail(id) {
     const b = ev.target.closest('[data-v]'); if (!b) return; const v = b.dataset.v;
     if (v === 'close') return ov.remove();
     if (v === 'record') { ev.preventDefault(); ov.remove(); return m.entity === 'pis' ? openPI(m.entityId) : openEntry(m.entityId); }
-    if (v === 'mailapp') { if (m.status === 'queued' || m.status === 'failed') { try { await api.setEmailStatus(m.id, 'mailapp', 'Opened in mail app by ' + api.me().name); } catch (e) {} } setTimeout(() => { ov.remove(); render({ keepScroll: true }); }, 300); return; }
+    if (v === 'mailapp') { if (m.status === 'queued' || m.status === 'failed') { try { await api.setEmailStatus(m.id, 'mailapp', 'Opened in mail app by ' + api.me().name); } catch (e) { } } setTimeout(() => { ov.remove(); render({ keepScroll: true }); }, 300); return; }
     let note = '';
     if (v === 'failed') { note = prompt('Failure reason (e.g. bounced)?', 'Bounced – mailbox unavailable'); if (note === null) return; }
     try { await api.setEmailStatus(m.id, v, note); ov.remove(); toast('Email marked ' + EMAIL_STATUS[v].toLowerCase()); render({ keepScroll: true }); } catch (err) { toast(err.message, 'error'); }
@@ -8777,7 +8834,7 @@ Object.assign(ACT, {
   'view-email': el => viewEmail(el.dataset.id),
   'compose-email': el => composeEmail(el.dataset.entity, el.dataset.id),
   'ob-set': el => { S.outbox.status = el.dataset.v; render({ keepScroll: true }); },
-  'ob-mailapp': async el => { const m = api.get('emails', el.dataset.id); if (m && ['queued', 'failed'].includes(m.status) && api.can('email.status')) { try { await api.setEmailStatus(m.id, 'mailapp', 'Opened in mail app by ' + api.me().name); } catch (e) {} setTimeout(() => render({ keepScroll: true }), 300); } window.location.href = el.getAttribute('href'); },
+  'ob-mailapp': async el => { const m = api.get('emails', el.dataset.id); if (m && ['queued', 'failed'].includes(m.status) && api.can('email.status')) { try { await api.setEmailStatus(m.id, 'mailapp', 'Opened in mail app by ' + api.me().name); } catch (e) { } setTimeout(() => render({ keepScroll: true }), 300); } window.location.href = el.getAttribute('href'); },
   'em-save-settings': async () => {
     const f = $('#emForm'); const cc = splitEmails(f.cc.value); const bad = [f.from.value.trim(), ...cc].filter(x => !validEmail(x));
     if (bad.length) return toast('Not a valid email: ' + bad.join(', '), 'error');
@@ -8822,14 +8879,16 @@ function partyForm(kind, id, { quick = false, cb = null, tab = 'company', preset
     </div>`;
   const gstHint = () => { const g = gi(); return g ? (g.valid ? `✓ ${esc(IN_STATES[g.stateCode] || '')} · PAN ${esc(g.pan)}` : '<span class="out">A GSTIN has 15 characters, e.g. 27ABCDE1234F1Z5</span>') : 'State and PAN fill in from the GSTIN'; };
   const stateHint = () => v.stateCode ? `GST on ${L === 'client' ? 'invoices' : 'bills'}: <b>${esc(GST_TYPES[gstTypeForState(v.stateCode)])}</b>` : '';
-  const company = () => { const g = gi();
+  const company = () => {
+    const g = gi();
     return `<div class="fgrid c2">
       ${f('name', L === 'client' ? 'Client name *' : 'Vendor name *', inp('name', v.name, 'placeholder="Registered business name"'), 'span3')}
       ${F.errs.gstin ? f('gstin', 'GSTIN', inp('gstin', v.gstin, 'style="text-transform:uppercase" maxlength="15"')) : `<div class="field"><label>GSTIN</label>${inp('gstin', v.gstin, 'placeholder="27ABCDE1234F1Z5" style="text-transform:uppercase" maxlength="15"')}<div class="hint" id="pfGstHint">${gstHint()}</div></div>`}
       <div class="field"><label>State</label><select class="select" data-p-f="stateCode">${stateOptions(v.stateCode)}</select><div class="hint" id="pfStateHint">${stateHint()}</div></div>
       ${f('address', 'Billing address', `<textarea class="textarea" data-p-f="address" rows="2" placeholder="Building, street, area, city">${esc(v.address || '')}</textarea>`, 'span3')}
       ${f('pincode', 'PIN code', inp('pincode', v.pincode, 'inputmode="numeric" maxlength="6"'))}
-    </div>`; };
+    </div>`;
+  };
   const people = () => `<div class="pf-help">${icon('info')}<span>Tag who receives what. <b>Accounts</b> people get payment advices, receipts and PIs; <b>Projects</b> are copied on PIs and receipts; <b>Management</b> on PIs. The email is filled in for you at entry time.</span></div>
       <div class="pf-people">${v.contacts.map(contactCard).join('')}</div>
       <button type="button" class="btn btn-sm" data-p="add-person">${icon('plus')} Add person</button>`;
@@ -8847,13 +8906,15 @@ function partyForm(kind, id, { quick = false, cb = null, tab = 'company', preset
       ${f('bank.upi', 'UPI ID', inp('bank.upi', v.bank.upi, 'placeholder="name@bank"'))}
     </div></div>` : ''}
     ${f('notes', 'Notes', `<textarea class="textarea" data-p-f="notes" rows="2">${esc(v.notes || '')}</textarea>`)}`;
-  const quickBody = () => { const c = v.contacts[0]; const g = gi();
+  const quickBody = () => {
+    const c = v.contacts[0]; const g = gi();
     return `<div class="fgrid c2">${f('name', L === 'client' ? 'Client name *' : 'Vendor name *', inp('name', v.name), 'span3')}
       <div class="field"><label>GSTIN</label>${inp('gstin', v.gstin, 'style="text-transform:uppercase" maxlength="15"')}<div class="hint" id="pfGstHint">${g ? gstHint() : 'Optional · fills the state'}</div></div>
       ${f('stateCode', 'State', `<select class="select" data-p-f="stateCode">${stateOptions(v.stateCode)}</select>`)}
       <div class="span3 fsec-h" style="margin:6px 0 0">Main contact · ${L === 'client' ? 'accounts' : 'billing'}</div>
       ${f('c0name', 'Name', inp('contacts.0.name', c.name))}${f('c0email', 'Email', inp('contacts.0.email', c.email, 'type="email"'))}${f('c0phone', 'Phone', inp('contacts.0.phone', c.phone, 'type="tel"'))}
-      </div><button type="button" class="ef-link" data-p="full" style="margin-top:12px">${icon('plus').replace('<svg', '<svg style="width:13px;height:13px"')} Add more people, address, ${kind === 'vendor' ? 'bank details, ' : ''}credit terms</button>`; };
+      </div><button type="button" class="ef-link" data-p="full" style="margin-top:12px">${icon('plus').replace('<svg', '<svg style="width:13px;height:13px"')} Add more people, address, ${kind === 'vendor' ? 'bank details, ' : ''}credit terms</button>`;
+  };
   const draw = () => {
     tabsEl.innerHTML = F.quick ? '' : `<div class="pf-tabs">${PF_TABS.map(([k, l]) => `<button type="button" class="${F.tab === k ? 'on' : ''}" data-p="tab" data-v="${k}">${l}${k === 'people' ? ` <span class="tw-n">${v.contacts.filter(c => c.name || c.email || c.phone).length}</span>` : ''}${tabErr(k) ? ' <span class="pf-dot"></span>' : ''}</button>`).join('')}</div>`;
     body.innerHTML = F.quick ? quickBody() : F.tab === 'company' ? company() : F.tab === 'people' ? people() : tax();
@@ -8867,8 +8928,10 @@ function partyForm(kind, id, { quick = false, cb = null, tab = 'company', preset
   const tabErr = k => Object.keys(F.errs).some(e => (k === 'company' ? ['name', 'gstin', 'stateCode'] : k === 'people' ? [] : ['pan', 'tan', 'bank.ifsc', 'creditDays']).includes(e) || (k === 'people' && /^c\d/.test(e)));
   const setPath = (path, val) => { const ks = path.split('.'); let o = v; for (let i = 0; i < ks.length - 1; i++) o = o[ks[i]]; o[ks[ks.length - 1]] = val; };
   const onChange = (k, val, live) => {
-    if (k === 'gstin') { val = String(val).toUpperCase().trim(); setPath(k, val); const g = gstinInfo(val); if (g && g.valid) { if (g.stateCode) v.stateCode = g.stateCode; if (!v.pan || v.pan === (gstinInfo(old && old.gstin) || {}).pan) v.pan = g.pan; if (F.gstAuto || !old) v.gstType = gstTypeForState(v.stateCode) || v.gstType; }
-      delete F.errs.gstin; const h = $('#pfGstHint', body); if (h) h.innerHTML = val ? gstHint() : 'State and PAN fill in from the GSTIN'; const st = $('[data-p-f=stateCode]', body); if (st) st.value = v.stateCode || ''; const sh = $('#pfStateHint', body); if (sh) sh.innerHTML = stateHint(); return; }
+    if (k === 'gstin') {
+      val = String(val).toUpperCase().trim(); setPath(k, val); const g = gstinInfo(val); if (g && g.valid) { if (g.stateCode) v.stateCode = g.stateCode; if (!v.pan || v.pan === (gstinInfo(old && old.gstin) || {}).pan) v.pan = g.pan; if (F.gstAuto || !old) v.gstType = gstTypeForState(v.stateCode) || v.gstType; }
+      delete F.errs.gstin; const h = $('#pfGstHint', body); if (h) h.innerHTML = val ? gstHint() : 'State and PAN fill in from the GSTIN'; const st = $('[data-p-f=stateCode]', body); if (st) st.value = v.stateCode || ''; const sh = $('#pfStateHint', body); if (sh) sh.innerHTML = stateHint(); return;
+    }
     if (k === 'stateCode') { v.stateCode = val; if (F.gstAuto || !old) v.gstType = gstTypeForState(val) || v.gstType; const sh = $('#pfStateHint', body); if (sh) sh.innerHTML = stateHint(); return; }
     if (k === 'gstType') { v.gstType = val; F.gstAuto = false; return draw(); }
     if (/^contacts\.\d+\.whatsapp$/.test(k)) { setPath(k, !!val); return; }
@@ -8879,7 +8942,7 @@ function partyForm(kind, id, { quick = false, cb = null, tab = 'company', preset
     const m = k.match(/^contacts\.(\d+)\.(name|email)$/);
     if (m) { const i = +m[1], c = v.contacts[i], card = $(`.pf-person[data-i="${i}"]`, body); if (card) { $('.pf-p-head b', card).textContent = c.name || 'Person ' + (i + 1); $('.pf-avatar', card).textContent = (c.name || c.email || '?').trim().charAt(0).toUpperCase() || '?'; } footNote(); }
   };
-  const _unused = () => { const a = document.activeElement, k = a && a.dataset && a.dataset.pF, pos = a && a.selectionStart; draw(); if (k) { const el = $(`[data-p-f="${k}"]`, body); if (el) { el.focus(); try { el.setSelectionRange(pos, pos); } catch (e) {} } } };
+  const _unused = () => { const a = document.activeElement, k = a && a.dataset && a.dataset.pF, pos = a && a.selectionStart; draw(); if (k) { const el = $(`[data-p-f="${k}"]`, body); if (el) { el.focus(); try { el.setSelectionRange(pos, pos); } catch (e) { } } } };
   body.addEventListener('input', ev => { const el = ev.target.closest('[data-p-f]'); if (!el || el.tagName === 'SELECT' || el.type === 'checkbox') return; onChange(el.dataset.pF, el.value, true); });
   body.addEventListener('change', ev => {
     const t = ev.target;
@@ -8906,7 +8969,7 @@ function partyForm(kind, id, { quick = false, cb = null, tab = 'company', preset
       v.contacts.forEach((c, i) => { c.email = String(c.email || '').trim(); if (c.email && !validEmail(c.email)) errs['c' + i + 'email'] = 'Not a valid email'; });
       if (Object.keys(errs).length) { F.errs = errs; const first = Object.keys(errs)[0]; F.tab = /^c\d/.test(first) ? 'people' : ['pan', 'tan', 'bank.ifsc'].includes(first) ? 'tax' : 'company'; draw(); return toast(Object.values(errs)[0], 'error'); }
       const contacts = v.contacts.filter(c => c.name || c.email || c.phone).map(c => ({ ...c, name: String(c.name || '').trim(), designation: String(c.designation || '').trim(), phone: String(c.phone || '').trim(), tags: c.tags || [] }));
-      
+
       // Crucial validation: Ensure at least one contact has an email and receives_accounts is enabled
       if (kind === 'client') {
         const hasAccountsEmail = contacts.some(c => c.email && validEmail(c.email) && (c.tags || []).includes('accounts'));
@@ -8918,9 +8981,11 @@ function partyForm(kind, id, { quick = false, cb = null, tab = 'company', preset
         }
       }
 
-      const rec = { kind, name: v.name, gstin: String(v.gstin || '').toUpperCase(), gstType: v.gstType, stateCode: v.stateCode || '', pan: v.pan || '', address: v.address || '', pincode: v.pincode || '', creditDays: v.creditDays === '' || v.creditDays == null ? null : +v.creditDays,
+      const rec = {
+        kind, name: v.name, gstin: String(v.gstin || '').toUpperCase(), gstType: v.gstType, stateCode: v.stateCode || '', pan: v.pan || '', address: v.address || '', pincode: v.pincode || '', creditDays: v.creditDays === '' || v.creditDays == null ? null : +v.creditDays,
         tan: kind === 'client' ? (v.tan || '') : '', contacts, bank: kind === 'vendor' && v.bank && Object.values(v.bank).some(Boolean) ? { ...v.bank } : null, notes: v.notes || '',
-        email: [...new Set(contacts.map(c => c.email).filter(Boolean))].join(', '), phone: (contacts.find(c => c.phone) || {}).phone || '' };
+        email: [...new Set(contacts.map(c => c.email).filter(Boolean))].join(', '), phone: (contacts.find(c => c.phone) || {}).phone || ''
+      };
       try {
         b.disabled = true;
 
@@ -9528,13 +9593,19 @@ function complianceItems({ fromYm, toYm } = {}) {
   const ptRec = api.list('recurring').find(r => r.categoryId === 'cat_ptax' && r.active);
   for (let ym = fromYm; ym <= toYm; ym = addMonths(ym, 1)) {
     const nx = addMonths(ym, 1), ended = lastDay(ym) < TODAY;
-    if (on.tds !== false) { const amt = ended || ym === ymOf(TODAY) ? tdsDeducted([ym]) : null; const paid = tdsPaid[ym] || [];
-      add({ key: 'tds:' + ym, type: 'tds', period: ym, label: 'TDS deposit · ' + monthLabel(ym, true), due: ym.slice(5) === '03' ? nx + '-30' : ymDate(nx, 7), amount: amt, paid: sum(paid, e => e.amount), entries: paid, taxSub: 'tds' }); }
+    if (on.tds !== false) {
+      const amt = ended || ym === ymOf(TODAY) ? tdsDeducted([ym]) : null; const paid = tdsPaid[ym] || [];
+      add({ key: 'tds:' + ym, type: 'tds', period: ym, label: 'TDS deposit · ' + monthLabel(ym, true), due: ym.slice(5) === '03' ? nx + '-30' : ymDate(nx, 7), amount: amt, paid: sum(paid, e => e.amount), entries: paid, taxSub: 'tds' });
+    }
     if (on.gstr1 !== false && cs.gstFreq === 'monthly') add({ key: 'gstr1:' + ym, type: 'gstr1', period: ym, label: 'GSTR-1 · ' + monthLabel(ym, true), due: ymDate(nx, 11), amount: null });
-    if (on.gstr3b !== false && cs.gstFreq === 'monthly') { const net = ended ? gstNet(ym) : null; const paid = gstPaid[ym] || [];
-      add({ key: 'gstr3b:' + ym, type: 'gstr3b', period: ym, label: 'GSTR-3B · ' + monthLabel(ym, true), due: ymDate(nx, 20), amount: net == null ? null : Math.max(0, net), credit: net == null ? 0 : typeof gstMonth === 'function' ? totH(gstMonth(ym).carryOut) : net < 0 ? -net : 0, paid: sum(paid, e => e.amount), entries: paid, taxSub: 'gst', file: true }); }
-    if (on.pt !== false && cs.ptMonthly) { const paid = ptPaid[ym] || [];
-      add({ key: 'pt:' + ym, type: 'pt', period: ym, label: 'Professional tax · ' + monthLabel(ym, true), due: lastDay(ym), amount: ptRec ? ptRec.taxable : lastPT ? lastPT.amount : null, paid: sum(paid, e => e.amount), entries: paid, taxSub: 'pt' }); }
+    if (on.gstr3b !== false && cs.gstFreq === 'monthly') {
+      const net = ended ? gstNet(ym) : null; const paid = gstPaid[ym] || [];
+      add({ key: 'gstr3b:' + ym, type: 'gstr3b', period: ym, label: 'GSTR-3B · ' + monthLabel(ym, true), due: ymDate(nx, 20), amount: net == null ? null : Math.max(0, net), credit: net == null ? 0 : typeof gstMonth === 'function' ? totH(gstMonth(ym).carryOut) : net < 0 ? -net : 0, paid: sum(paid, e => e.amount), entries: paid, taxSub: 'gst', file: true });
+    }
+    if (on.pt !== false && cs.ptMonthly) {
+      const paid = ptPaid[ym] || [];
+      add({ key: 'pt:' + ym, type: 'pt', period: ym, label: 'Professional tax · ' + monthLabel(ym, true), due: lastDay(ym), amount: ptRec ? ptRec.taxable : lastPT ? lastPT.amount : null, paid: sum(paid, e => e.amount), entries: paid, taxSub: 'pt' });
+    }
   }
   // quarterly & annual items by FY
   const fy0 = fyOf(fromYm + '-01'), fy1 = fyOf(toYm + '-01');
@@ -9560,8 +9631,12 @@ function complianceItems({ fromYm, toYm } = {}) {
         add({ key: 'adv:' + fy + ':' + (i + 1), type: 'adv', period: ymOf(due), label: `Advance tax · instalment ${i + 1} (${cum}%) · ${fyLabel(fy)}`, due, amount: need == null ? null : Math.max(0, r2(need - (paidBy - sum(inst, e => e.amount)))), cum: need, paid: sum(inst, e => e.amount), paidToDate: paidBy, entries: inst, taxSub: 'adv', noEstimate: !est });
       });
     }
-    if (on.pt !== false && !cs.ptMonthly) { const due = (fy + 1) + '-03-31'; if (ymOf(due) >= fromYm && ymOf(due) <= toYm) { const paid = statEntries('cat_ptax').filter(e => fyOf(e.date) === fy); const per = ptRec ? ptRec.taxable : lastPT ? lastPT.amount : null;
-      add({ key: 'pt:' + fy, type: 'pt', period: ymOf(due), label: 'Professional tax · ' + fyLabel(fy), due, amount: per == null ? null : per * 12, paid: sum(paid, e => e.amount), entries: paid, taxSub: 'pt' }); } }
+    if (on.pt !== false && !cs.ptMonthly) {
+      const due = (fy + 1) + '-03-31'; if (ymOf(due) >= fromYm && ymOf(due) <= toYm) {
+        const paid = statEntries('cat_ptax').filter(e => fyOf(e.date) === fy); const per = ptRec ? ptRec.taxable : lastPT ? lastPT.amount : null;
+        add({ key: 'pt:' + fy, type: 'pt', period: ymOf(due), label: 'Professional tax · ' + fyLabel(fy), due, amount: per == null ? null : per * 12, paid: sum(paid, e => e.amount), entries: paid, taxSub: 'pt' });
+      }
+    }
     if (on.gstr9 !== false && cs.gstFreq) { const due = (fy + 1) + '-12-31'; if (ymOf(due) >= fromYm && ymOf(due) <= toYm) add({ key: 'gstr9:' + fy, type: 'gstr9', period: ymOf(due), label: 'GSTR-9 · ' + fyLabel(fy), due, amount: null, file: true }); }
     if (on.itr !== false) {
       [['audit', (fy + 1) + '-09-30', 'Tax audit report · '], ['itr', (fy + 1) + '-10-31', 'Income tax return · ']].forEach(([t, due, l]) => { if (ymOf(due) >= fromYm && ymOf(due) <= toYm) add({ key: t + ':' + fy, type: t, period: ymOf(due), label: l + fyLabel(fy), due, amount: null, file: true }); });
@@ -9692,7 +9767,7 @@ function complianceSettingsCard() {
 }
 ACT['cp-save-settings'] = () => {
   const f = $('#cpForm'), cs = featureSettings().compliance;
-  const items = {}; ['tds', 'gstr1', 'gstr3b', 'pt', 'adv', 'tdsret', 'f16a', 'gstr9', 'itr'].forEach(k => items[k] = f['it_' + k].checked);
+  const items = {};['tds', 'gstr1', 'gstr3b', 'pt', 'adv', 'tdsret', 'f16a', 'gstr9', 'itr'].forEach(k => items[k] = f['it_' + k].checked);
   Object.assign(cs, { gstFreq: f.gstFreq.value, ptMonthly: f.ptMonthly.value === '1', advTaxEstimate: +f.advTaxEstimate.value || 0, items }); cs.advTaxByFy = Object.assign({}, cs.advTaxByFy, { [fyOf(TODAY)]: +f.advTaxEstimate.value || 0 });
   api.log('update', 'settings', 'compliance', 'Compliance settings updated'); Store.persist(); toast('Compliance settings saved'); render({ keepScroll: true });
 };
@@ -9727,10 +9802,12 @@ function reminderState(pi) {
 }
 function reminderVars(pi, offset) {
   const st = Sales.piState(pi), v = piEmailVars(pi), days = diffDays(TODAY, pi.dueDate), udyam = Store.data.settings.udyamNo;
-  return { ...v, pi_balance: money(st.outstanding), days_overdue: Math.max(0, days),
+  return {
+    ...v, pi_balance: money(st.outstanding), days_overdue: Math.max(0, days),
     status_line: days < 0 ? `is due on ${fmtDate(pi.dueDate)}` : days === 0 ? 'is due today' : `is now ${days} days past its due date of ${fmtDate(pi.dueDate)}`,
     subject_prefix: days < 0 ? 'Reminder' : days === 0 ? 'Due today' : `Overdue ${days} days`,
-    msme_line: udyam ? `As a registered micro/small enterprise (${udyam}), payments to us are due within 45 days under the MSMED Act, 2006.\n\n` : '' };
+    msme_line: udyam ? `As a registered micro/small enterprise (${udyam}), payments to us are due within 45 days under the MSMED Act, 2006.\n\n` : ''
+  };
 }
 async function sendReminder(pi, stage, { manual = false } = {}) {
   const c = api.get('parties', pi.clientId), R = featureSettings().reminders;
@@ -9777,7 +9854,7 @@ function statementVars(clientId) {
   const rows = openPIsFor(clientId), c = api.get('parties', clientId);
   const pad = (s, n, r) => { s = String(s); return r ? s.padStart(n) : s.padEnd(n); };
   const table = [`${pad('PI no.', 22)}${pad('PI date', 13)}${pad('Due', 13)}${pad('Balance', 14, 1)}  Status`, '-'.repeat(76),
-    ...rows.map(({ p, st }) => `${pad(p.piNo.split('/').slice(-2).join('/'), 22)}${pad(fmtDate(p.date), 13)}${pad(fmtDate(p.dueDate), 13)}${pad(money(st.outstanding), 14, 1)}  ${st.overdueDays ? st.overdueDays + ' days overdue' : 'Not yet due'}`)].join('\n');
+  ...rows.map(({ p, st }) => `${pad(p.piNo.split('/').slice(-2).join('/'), 22)}${pad(fmtDate(p.date), 13)}${pad(fmtDate(p.dueDate), 13)}${pad(money(st.outstanding), 14, 1)}  ${st.overdueDays ? st.overdueDays + ' days overdue' : 'Not yet due'}`)].join('\n');
   const total = sum(rows, x => x.st.outstanding), udyam = Store.data.settings.udyamNo;
   return { party: c ? c.name : '', date: fmtDate(TODAY), statement_table: table, total_due: money(total), company: Store.data.settings.company, msme_line: udyam ? `As a registered micro/small enterprise (${udyam}), payments to us are due within 45 days under the MSMED Act, 2006.\n\n` : '' };
 }
@@ -9850,8 +9927,10 @@ function digestData() {
   const lastImport = {}; Store.data.bankImports.filter(i => !i.deleted).forEach(i => { if (!lastImport[i.accountId] || i.to > lastImport[i.accountId]) lastImport[i.accountId] = i.to; });
   const ym = ymOf(TODAY), billed = sum(api.list('pis').filter(p => p.status !== 'cancelled' && ymOf(p.date) === ym), p => p.taxable), target = sum(api.list('departments'), d => Sales.targetForMonth(ym, d.id));
   const tds = typeof tdsSummary === 'function' ? tdsSummary(fyOf(TODAY)) : null;
-  return { cash: Calc.cash(TODAY), cashPrev: Calc.cash(from7), inflow: sum(last.filter(e => e.type === 'inflow'), e => e.amount), outflow: sum(last.filter(e => e.type === 'outflow'), e => e.amount),
-    topIn: last.filter(e => e.type === 'inflow').sort((a, b) => b.amount - a.amount).slice(0, 3), overdue, dueSoon, recur, comp, remSent, bankOpen, lastImport, billed, target, tds };
+  return {
+    cash: Calc.cash(TODAY), cashPrev: Calc.cash(from7), inflow: sum(last.filter(e => e.type === 'inflow'), e => e.amount), outflow: sum(last.filter(e => e.type === 'outflow'), e => e.amount),
+    topIn: last.filter(e => e.type === 'inflow').sort((a, b) => b.amount - a.amount).slice(0, 3), overdue, dueSoon, recur, comp, remSent, bankOpen, lastImport, billed, target, tds
+  };
 }
 function digestText(D) {
   const L = [], h = s => { L.push(''); L.push(s.toUpperCase()); };
@@ -10348,9 +10427,11 @@ function creditNoteModal(piId) {
     const b = ev.target.closest('[data-x]'); if (!b) return; if (b.dataset.x === 'no') return ov.remove();
     const amt = r2(+$('#cnAmt', ov).value || 0), date = $('#cnDate', ov).value;
     if (!(amt > 0) || amt > pi.taxable - done + 0.01) return toast('Enter a value up to ' + money(pi.taxable - done), 'error');
-    try { assertGstOpen([ymOf(date)], 'credit notes');
+    try {
+      assertGstOpen([ymOf(date)], 'credit notes');
       await api.create('creditNotes', { piId, clientId: pi.clientId, date, cnNo: $('#cnNo', ov).value.trim(), taxable: amt, gstRate: pi.gstRate, gstType: pi.gstType, gstAmount: r2(amt * pi.gstRate / 100), reason: $('#cnWhy', ov).value, deleted: false }, { summary: `Credit note ${$('#cnNo', ov).value.trim()} · ${money(amt)} against ${pi.taxInvoiceNo}` });
-      ov.remove(); toast('Credit note saved'); openPI(piId); } catch (err) { toast(err.message, 'error'); }
+      ov.remove(); toast('Credit note saved'); openPI(piId);
+    } catch (err) { toast(err.message, 'error'); }
   });
 }
 function gstSectionHTML(pi) {
@@ -10372,12 +10453,12 @@ function gstPackSheets(ym) {
   const M = gstMonth(ym), co = Store.data.settings.company, gstin = Store.data.settings.gstin || '';
   const H = h => [h.taxable, h.igst, h.cgst, h.sgst, r2(h.igst + h.cgst + h.sgst)];
   const summary = [[`${co} · GSTIN ${gstin}`], [`GST working for ${monthLabel(ym, true)} · prepared ${fmtDate(TODAY)} · status ${GST_STATUS[M.status.status || 'draft'][0]}`], [],
-    ['Section', 'Taxable value', 'IGST', 'CGST', 'SGST', 'Total tax'],
-    ['3.1(a) Tax invoices (B2B + B2C)', ...H(M.inv)], ['  Advances received (no invoice yet)', ...H(M.adv)], ['  Less: advances adjusted', ...H(M.adj)], ['  Less: credit notes', ...H(M.cn)], ['Net output tax', ...H(M.out)],
-    ['3.1(b) Zero-rated exports under LUT', M.exp.taxable, 0, 0, 0, 0], [],
-    ['4(A)(5) Eligible ITC (bills)', ...H(M.itc)], ['4(D) Ineligible / blocked ITC', ...H(M.blocked)], ['Credit brought forward', '', M.carryIn.igst, M.carryIn.cgst, M.carryIn.sgst, r2(M.carryIn.igst + M.carryIn.cgst + M.carryIn.sgst)], [],
-    ['Payable in cash', '', M.cash.igst, M.cash.cgst, M.cash.sgst, M.cash.total], ['Credit carried forward', '', M.carryOut.igst, M.carryOut.cgst, M.carryOut.sgst, r2(M.carryOut.igst + M.carryOut.cgst + M.carryOut.sgst)], ['GST paid (challans recorded)', '', '', '', '', M.paid], [],
-    ['Set-off (credit used)', 'From IGST', 'From CGST', 'From SGST'], ['Against IGST', M.used.igst.igst, M.used.cgst.igst, M.used.sgst.igst], ['Against CGST', M.used.igst.cgst, M.used.cgst.cgst, 0], ['Against SGST', M.used.igst.sgst, 0, M.used.sgst.sgst]];
+  ['Section', 'Taxable value', 'IGST', 'CGST', 'SGST', 'Total tax'],
+  ['3.1(a) Tax invoices (B2B + B2C)', ...H(M.inv)], ['  Advances received (no invoice yet)', ...H(M.adv)], ['  Less: advances adjusted', ...H(M.adj)], ['  Less: credit notes', ...H(M.cn)], ['Net output tax', ...H(M.out)],
+  ['3.1(b) Zero-rated exports under LUT', M.exp.taxable, 0, 0, 0, 0], [],
+  ['4(A)(5) Eligible ITC (bills)', ...H(M.itc)], ['4(D) Ineligible / blocked ITC', ...H(M.blocked)], ['Credit brought forward', '', M.carryIn.igst, M.carryIn.cgst, M.carryIn.sgst, r2(M.carryIn.igst + M.carryIn.cgst + M.carryIn.sgst)], [],
+  ['Payable in cash', '', M.cash.igst, M.cash.cgst, M.cash.sgst, M.cash.total], ['Credit carried forward', '', M.carryOut.igst, M.carryOut.cgst, M.carryOut.sgst, r2(M.carryOut.igst + M.carryOut.cgst + M.carryOut.sgst)], ['GST paid (challans recorded)', '', '', '', '', M.paid], [],
+  ['Set-off (credit used)', 'From IGST', 'From CGST', 'From SGST'], ['Against IGST', M.used.igst.igst, M.used.cgst.igst, M.used.sgst.igst], ['Against CGST', M.used.igst.cgst, M.used.cgst.cgst, 0], ['Against SGST', M.used.igst.sgst, 0, M.used.sgst.sgst]];
   const KIND = { b2b: 'B2B', b2c: 'B2C', export: 'Export (LUT)', advance: 'Advance', adjust: 'Advance adjusted', cn: 'Credit note' };
   const sales = [['Type', 'Date', 'Invoice / document', 'Client', 'Client GSTIN', 'Place of supply', 'SAC', 'Rate %', 'Taxable value', 'IGST', 'CGST', 'SGST', 'Invoice value'], ...M.sales.map(r => [KIND[r.kind], fmtDate(r.date), r.no, r.party ? r.party.name : '', r.party ? r.party.gstin || '' : '', posOf(r.party), r.sac, r.rate, r.taxable, r.igst, r.cgst, r.sgst, r2(r.taxable + totH(r))]), ['', '', 'Total', '', '', '', '', '', ...H(M.sales.reduce((a, r) => addH(a, r), ZERO())).slice(0, 4), '']];
   const pur = [['Bill date', 'Bill no.', 'Vendor', 'Vendor GSTIN', 'Category', 'Rate %', 'Taxable value', 'IGST', 'CGST', 'SGST', 'ITC', 'Paid on'], ...M.purch.map(r => [fmtDate(r.date), r.no, r.party ? r.party.name : '', r.party ? r.party.gstin || '' : '', r.category, r.rate, r.taxable, r.igst, r.cgst, r.sgst, r.eligible ? 'Eligible' : 'Ineligible', r.paidOn ? fmtDate(r.paidOn) : 'Unpaid'])];
@@ -10529,7 +10610,8 @@ function logBillModal(pre = {}) {
     const b = ev.target.closest('[data-x]'); if (!b) return; if (b.dataset.x === 'no') return ov.remove();
     const vend = api.get('parties', $('#lbV', ov).value), t = r2(+$('#lbT', ov).value || 0), rate = +$('#lbR', ov).value, d = $('#lbD', ov).value, no = $('#lbNo', ov).value.trim();
     if (!vend || !no || !(t > 0) || !d) return toast('Vendor, bill no., date and value are required', 'error');
-    try { assertGstOpen([ymOf(d)], 'bills');
+    try {
+      assertGstOpen([ymOf(d)], 'bills');
       const gt = vend.gstin ? (vend.gstin.slice(0, 2) === HOME_STATE ? 'intra' : 'inter') : (vend.gstType !== 'none' ? vend.gstType : 'intra');
       await api.create('gstBills', { vendorId: vend.id, billNo: no, billDate: d, taxable: t, gstRate: rate, gstType: gt, gstAmount: r2(t * rate / 100), categoryId: $('#lbC', ov).value, itc: !(api.get('categories', $('#lbC', ov).value) || {}).itcBlocked, deleted: false }, { summary: `Bill ${no} · ${vend.name} · ${money(t)} logged for GST` });
       ov.remove(); toast('Bill logged'); render({ keepScroll: true });
@@ -10553,8 +10635,10 @@ Object.assign(ACT, {
   'gst-tab': el => { if (S.page !== 'gst') location.hash = '#/gst'; S.gst.tab = el.dataset.v; render({ keepScroll: true }); },
   'gst-dl': async () => { const f = await gstPackFile(S.gst.ym); downloadFile(f); toast('Downloaded ' + f.name); },
   'gst-send': () => sendGstToCA(S.gst.ym),
-  'gst-confirm': async () => { const ym = S.gst.ym; const ov = openModal(`<div class="modal-h"><h2>CA confirmed ${monthLabel(ym, true)}</h2></div><div class="modal-b"><div class="field"><label>Note</label><input class="input" id="gcNote" placeholder="e.g. Confirmed on call, no changes"></div><div class="hint" style="margin-top:8px">The month locks: entries, tax invoices and credit notes in it can't be changed until the Owner reopens it.</div></div><div class="modal-f"><button class="btn" data-x="no">Cancel</button><button class="btn btn-gold" data-x="yes">Confirm & lock</button></div>`, 'sm');
-    ov.addEventListener('click', ev => { const b = ev.target.closest('[data-x]'); if (!b) return; if (b.dataset.x === 'yes') { Store.data.gstMonths[ym] = { ...(Store.data.gstMonths[ym] || {}), status: 'confirmed', confirmedAt: nowISO(), by: api.me().id, note: $('#gcNote', ov).value.trim(), snapshot: gstSnapshot(ym) }; api.log('lock', 'gstMonths', ym, `GST ${monthLabel(ym, true)} confirmed by CA`); Store.persist(); toast('Confirmed and locked'); render({ keepScroll: true }); } ov.remove(); }); },
+  'gst-confirm': async () => {
+    const ym = S.gst.ym; const ov = openModal(`<div class="modal-h"><h2>CA confirmed ${monthLabel(ym, true)}</h2></div><div class="modal-b"><div class="field"><label>Note</label><input class="input" id="gcNote" placeholder="e.g. Confirmed on call, no changes"></div><div class="hint" style="margin-top:8px">The month locks: entries, tax invoices and credit notes in it can't be changed until the Owner reopens it.</div></div><div class="modal-f"><button class="btn" data-x="no">Cancel</button><button class="btn btn-gold" data-x="yes">Confirm & lock</button></div>`, 'sm');
+    ov.addEventListener('click', ev => { const b = ev.target.closest('[data-x]'); if (!b) return; if (b.dataset.x === 'yes') { Store.data.gstMonths[ym] = { ...(Store.data.gstMonths[ym] || {}), status: 'confirmed', confirmedAt: nowISO(), by: api.me().id, note: $('#gcNote', ov).value.trim(), snapshot: gstSnapshot(ym) }; api.log('lock', 'gstMonths', ym, `GST ${monthLabel(ym, true)} confirmed by CA`); Store.persist(); toast('Confirmed and locked'); render({ keepScroll: true }); } ov.remove(); });
+  },
   'gst-reopen': async () => { const ym = S.gst.ym; if (!await confirmBox({ title: `Reopen ${monthLabel(ym, true)}?`, body: 'Changes become possible again. Send the working to the CA again after any change.', ok: 'Reopen' })) return; Store.data.gstMonths[ym] = { ...(Store.data.gstMonths[ym] || {}), status: 'draft', reopenedAt: nowISO() }; api.log('unlock', 'gstMonths', ym, `GST ${monthLabel(ym, true)} reopened`); Store.persist(); render({ keepScroll: true }); },
   'gst-bill': () => logBillModal(),
   'gst-2b-sample': () => import2B(new File([sample2B(S.gst.ym)], `GSTR2B_${S.gst.ym}.csv`, { type: 'text/csv' }), S.gst.ym),
@@ -10795,9 +10879,9 @@ const chLabel = c => c ? [c.serial, c.bsr, fmtDate(c.date)].filter(Boolean).join
 function tdsMonthSheets(ym) {
   const M = tdsMonth(ym);
   const sum1 = [[coHead()], [`TDS working for ${monthLabel(ym, true)} · deposit due ${fmtDate(M.due)} · prepared ${fmtDate(TODAY)} · status ${GST_STATUS[M.status.status || 'draft'][0]}`], [],
-    ['Section', 'Nature', 'Return', 'Deductees', 'Amount paid / credited', 'TDS deducted', 'Deposited', 'Balance', 'Interest (est.)', 'Interest paid'],
-    ...M.bySec.map(s => [s.sec || '—', s.n, s.form, s.deductees, s.base, s.tds, s.paid, s.balance, s.interest, s.interestPaid]),
-    ['Total', '', '', '', r2(sum(M.bySec, s => s.base)), M.tds, M.paid, M.balance, M.interest, M.interestPaid]];
+  ['Section', 'Nature', 'Return', 'Deductees', 'Amount paid / credited', 'TDS deducted', 'Deposited', 'Balance', 'Interest (est.)', 'Interest paid'],
+  ...M.bySec.map(s => [s.sec || '—', s.n, s.form, s.deductees, s.base, s.tds, s.paid, s.balance, s.interest, s.interestPaid]),
+  ['Total', '', '', '', r2(sum(M.bySec, s => s.base)), M.tds, M.paid, M.balance, M.interest, M.interestPaid]];
   const ded = [['TDS date', 'Paid on', 'Deductee', 'PAN', 'Section', 'Category', 'Bill / ref', 'Amount paid / credited', 'Rate %', 'TDS', 'Challan (serial · BSR · date)'], ...M.rows.map(r => [fmtDate(r.date), fmtDate(r.paidOn), r.party ? r.party.name : '', r.pan, r.sec, r.cat, r.e.refNo || '', r.base, r.rate, r.tds, chLabel(r.challan)])];
   const chs = [['Date', 'Section', 'BSR code', 'Challan serial', 'Tax', 'Interest', 'Late fee', 'Total', 'On time'], ...M.challans.map(c => [fmtDate(c.date), c.sec || 'Not split', c.bsr, c.serial, c.tax, c.interest, c.fee, c.amount, c.date <= M.due ? 'Yes' : 'Late'])];
   const dw = [['Deductee', 'PAN', 'Section', 'Entries', 'Amount paid / credited', 'TDS'], ...deducteeTotals(M.rows).map(x => [x.p ? x.p.name : '', panOf(x.p), x.sec, x.n, x.base, x.tds])];
@@ -10808,7 +10892,7 @@ function tdsMonthSheets(ym) {
 function tdsQuarterSheets(fy, q) {
   const Q = tdsQuarter(fy, q), [f26, f24] = Q.forms;
   const sum1 = [[coHead()], [`TDS returns for ${qText(fy, q)} · due ${fmtDate(retDue(fy, q))}`], [], ['Return', 'Section', 'Deductees', 'Amount paid / credited', 'TDS deducted', 'Deposited (challans)', 'Late fee 234E (est.)'],
-    ...Q.forms.flatMap(F => [...new Set(F.rows.map(r => r.sec))].map(s => { const rs = F.rows.filter(r => r.sec === s); return [F.form, s, new Set(rs.map(r => r.party && r.party.id)).size, r2(sum(rs, r => r.base)), r2(sum(rs, r => r.tds)), r2(sum(Q.challans.filter(c => c.sec === s), c => c.tax)), ''] }).concat([[F.form + ' total', '', F.deductees, F.base, F.tds, '', F.fee]]))];
+  ...Q.forms.flatMap(F => [...new Set(F.rows.map(r => r.sec))].map(s => { const rs = F.rows.filter(r => r.sec === s); return [F.form, s, new Set(rs.map(r => r.party && r.party.id)).size, r2(sum(rs, r => r.base)), r2(sum(rs, r => r.tds)), r2(sum(Q.challans.filter(c => c.sec === s), c => c.tax)), ''] }).concat([[F.form + ' total', '', F.deductees, F.base, F.tds, '', F.fee]]))];
   const ann = F => [['Deductee', 'PAN', 'Section', 'Date of payment / credit', 'Amount paid / credited', 'Rate %', 'TDS deducted', 'Date of deduction', 'Challan serial', 'BSR code', 'Challan date'], ...F.rows.map(r => [r.party ? r.party.name : '', r.pan, r.sec, fmtDate(r.paidOn < r.date ? r.paidOn : r.date), r.base, r.rate, r.tds, fmtDate(r.date), r.challan ? r.challan.serial : '', r.challan ? r.challan.bsr : '', r.challan ? fmtDate(r.challan.date) : 'Not deposited'])];
   const emp = [['Employee', 'PAN', ...Q.months.map(m => monthLabel(m)), 'Salary paid (quarter)', 'TDS (quarter)'], ...[...new Set(f24.rows.map(r => r.party && r.party.id))].map(id => { const rs = f24.rows.filter(r => r.party && r.party.id === id), p = api.get('parties', id); return [p ? p.name : '', panOf(p), ...Q.months.map(m => r2(sum(rs.filter(r => ymOf(r.date) === m), r => r.tds))), r2(sum(rs, r => r.base)), r2(sum(rs, r => r.tds))]; })];
   const chs = [['Month', 'Date', 'Section', 'BSR code', 'Challan serial', 'Tax', 'Interest', 'Late fee', 'Total'], ...Q.Ms.flatMap(M => M.challans.map(c => [monthLabel(M.ym, true), fmtDate(c.date), c.sec || 'Not split', c.bsr, c.serial, c.tax, c.interest, c.fee, c.amount]))];
@@ -10942,9 +11026,11 @@ PAGES.tdsp = {
         ${ch.length ? `<div class="card"><div class="card-h"><div class="grow"><h3>Before sending to the CA</h3><div class="sub">${ch.length} point${ch.length > 1 ? 's' : ''} in this month's records</div></div><button class="btn btn-sm" data-act="tdsp-tab" data-v="checks">See all</button></div>${ch.slice(0, 4).map(gstCheckRow).join('')}</div>` : ''}`;
     } else if (T === 'deductions') {
       body = `<div class="card"><div class="card-h"><div class="grow"><h3>Deductions register</h3><div class="sub">Month of the earlier of bill date and payment date. Change a section here; it's remembered for that vendor.</div></div></div><div class="tbl-wrap"><table class="tbl gst-reg"><thead><tr><th>TDS date</th><th>Deductee · PAN</th><th>Category</th><th>Section</th><th class="num">Paid / credited</th><th class="num">Rate</th><th class="num">TDS</th><th>Challan</th></tr></thead><tbody>
-        ${M.rows.map(r => { const w = tdsFY(fy).wrong.find(x => x.e.id === r.id); return `<tr><td class="nowrap">${fmtDate(r.date)}<div class="cell-sub">${r.paidOn !== r.date ? 'paid ' + fmtDate(r.paidOn) : r.party && r.party.kind === 'employee' ? 'salary' : 'paid same day'}</div></td><td><div class="cell-main"><a href="#" data-act="open-entry" data-id="${r.id}">${esc(r.party ? r.party.name : '—')}</a></div><div class="cell-sub mono">${esc(r.pan || 'No PAN')}</div></td><td style="font-size:12.5px">${esc(r.cat)}</td>
+        ${M.rows.map(r => {
+        const w = tdsFY(fy).wrong.find(x => x.e.id === r.id); return `<tr><td class="nowrap">${fmtDate(r.date)}<div class="cell-sub">${r.paidOn !== r.date ? 'paid ' + fmtDate(r.paidOn) : r.party && r.party.kind === 'employee' ? 'salary' : 'paid same day'}</div></td><td><div class="cell-main"><a href="#" data-act="open-entry" data-id="${r.id}">${esc(r.party ? r.party.name : '—')}</a></div><div class="cell-sub mono">${esc(r.pan || 'No PAN')}</div></td><td style="font-size:12.5px">${esc(r.cat)}</td>
           <td>${can && r.sec !== '192' ? `<select class="select sel-sm" data-tds-sec="${r.id}">${opts(SEC_ORDER.filter(s => s !== '192').map(s => [s, s]), r.sec, r.sec ? null : '—')}</select>` : `<span class="mono">${esc(r.sec || '—')}</span>`}</td>
-          <td class="num">${money(r.base)}</td><td class="num ${w ? 'out' : ''}" ${w ? `title="Expected ${w.exp.rate}%"` : ''}>${r.rate}%</td><td class="num"><b>${money(r.tds)}</b></td><td style="font-size:12px" class="mono">${r.challan ? esc(r.challan.serial || '✓') : '<span class="out">—</span>'}</td></tr>`; }).join('') || '<tr><td colspan="8"><div class="empty">No TDS deducted this month.</div></td></tr>'}
+          <td class="num">${money(r.base)}</td><td class="num ${w ? 'out' : ''}" ${w ? `title="Expected ${w.exp.rate}%"` : ''}>${r.rate}%</td><td class="num"><b>${money(r.tds)}</b></td><td style="font-size:12px" class="mono">${r.challan ? esc(r.challan.serial || '✓') : '<span class="out">—</span>'}</td></tr>`;
+      }).join('') || '<tr><td colspan="8"><div class="empty">No TDS deducted this month.</div></td></tr>'}
         </tbody>${M.rows.length ? `<tfoot><tr><td colspan="4">Total</td><td class="num">${money(sum(M.rows, r => r.base))}</td><td></td><td class="num">${money(M.tds)}</td><td></td></tr></tfoot>` : ''}</table></div></div>`;
     } else if (T === 'challans') {
       body = `<div class="card"><div class="card-h"><div class="grow"><h3>Challans for ${monthLabel(ym, true)}</h3><div class="sub">One challan per section (ITNS 281). Due ${fmtDate(M.due)}.</div></div>${can && M.bySec.length ? `<button class="btn btn-sm btn-gold" data-act="tdsp-challan" data-v="">${icon('plus')} Record challan</button>` : ''}</div><div class="tbl-wrap"><table class="tbl gst-reg"><thead><tr><th>Paid on</th><th>Section</th><th>BSR code</th><th>Challan no.</th><th class="num">Tax</th><th class="num">Interest</th><th class="num">Fee</th><th class="num">Total</th><th></th></tr></thead><tbody>
@@ -11000,8 +11086,10 @@ Object.assign(ACT, {
   'tdsp-qdl': async () => { const fy = fyOf(S.tdsp.ym + '-01'), q = quarterOf(S.tdsp.ym + '-01'); const f = await sheetsToFile(tdsQuarterSheets(fy, q), `TDS-returns-${qKey(fy, q)}-IUOVA`); downloadFile(f); toast('Downloaded ' + f.name); },
   'tdsp-qsend': () => sendTdsQuarter(fyOf(S.tdsp.ym + '-01'), quarterOf(S.tdsp.ym + '-01')),
   'tdsp-filed': el => markFiled(el.dataset.v),
-  'tdsp-confirm': () => { const ym = S.tdsp.ym; const ov = openModal(`<div class="modal-h"><h2>CA confirmed TDS for ${monthLabel(ym, true)}</h2></div><div class="modal-b"><div class="field"><label>Note</label><input class="input" id="tcNote" placeholder="e.g. Challans verified"></div><div class="hint" style="margin-top:8px">The month locks: TDS on entries and challans in it can't be changed until the Owner reopens it.</div></div><div class="modal-f"><button class="btn" data-x="no">Cancel</button><button class="btn btn-gold" data-x="yes">Confirm & lock</button></div>`, 'sm');
-    ov.addEventListener('click', ev => { const b = ev.target.closest('[data-x]'); if (!b) return; if (b.dataset.x === 'yes') { Store.data.tdsMonths[ym] = { ...(Store.data.tdsMonths[ym] || {}), status: 'confirmed', confirmedAt: nowISO(), by: api.me().id, note: $('#tcNote', ov).value.trim(), snapshot: tdsSnap(ym) }; api.log('lock', 'tdsMonths', ym, `TDS ${monthLabel(ym, true)} confirmed by CA`); Store.persist(); toast('Confirmed and locked'); render({ keepScroll: true }); } ov.remove(); }); },
+  'tdsp-confirm': () => {
+    const ym = S.tdsp.ym; const ov = openModal(`<div class="modal-h"><h2>CA confirmed TDS for ${monthLabel(ym, true)}</h2></div><div class="modal-b"><div class="field"><label>Note</label><input class="input" id="tcNote" placeholder="e.g. Challans verified"></div><div class="hint" style="margin-top:8px">The month locks: TDS on entries and challans in it can't be changed until the Owner reopens it.</div></div><div class="modal-f"><button class="btn" data-x="no">Cancel</button><button class="btn btn-gold" data-x="yes">Confirm & lock</button></div>`, 'sm');
+    ov.addEventListener('click', ev => { const b = ev.target.closest('[data-x]'); if (!b) return; if (b.dataset.x === 'yes') { Store.data.tdsMonths[ym] = { ...(Store.data.tdsMonths[ym] || {}), status: 'confirmed', confirmedAt: nowISO(), by: api.me().id, note: $('#tcNote', ov).value.trim(), snapshot: tdsSnap(ym) }; api.log('lock', 'tdsMonths', ym, `TDS ${monthLabel(ym, true)} confirmed by CA`); Store.persist(); toast('Confirmed and locked'); render({ keepScroll: true }); } ov.remove(); });
+  },
   'tdsp-reopen': async () => { const ym = S.tdsp.ym; if (!await confirmBox({ title: `Reopen TDS for ${monthLabel(ym, true)}?`, body: 'Changes become possible again. Send the working to the CA again after any change.', ok: 'Reopen' })) return; Store.data.tdsMonths[ym] = { ...(Store.data.tdsMonths[ym] || {}), status: 'draft', reopenedAt: nowISO() }; api.log('unlock', 'tdsMonths', ym, `TDS ${monthLabel(ym, true)} reopened`); Store.persist(); render({ keepScroll: true }); },
   'tdsp-ldc': el => ldcModal(el.dataset.id),
   'tdsp-csample': () => { const fy = fyOf(S.tdsp.ym + '-01'), q = quarterOf(S.tdsp.ym + '-01'); addCertFiles(sampleCertFiles(fy, q), fy, q); },
@@ -11010,6 +11098,19 @@ Object.assign(ACT, {
   'ts-save': () => { const f = $('#tsForm'), T = tdsSettings(); const tan = f.tan.value.trim().toUpperCase(), bsr = f.bsr.value.trim(); if (tan && !/^[A-Z]{4}\d{5}[A-Z]$/.test(tan)) return toast('TAN should look like MUMI12345A', 'error'); if (bsr && !/^\d{7}$/.test(bsr)) return toast('BSR code is 7 digits', 'error'); Object.assign(T, { tan, bsr }); api.log('update', 'settings', 'tds', 'TDS settings updated'); Store.persist(); toast('Saved'); render({ keepScroll: true }); },
 });
 document.addEventListener('change', async ev => {
+  const balanceTodayInput = ev.target.closest && ev.target.closest('[data-account-balance-today]');
+  if (balanceTodayInput) {
+    const updateBalance = (window as any).__updateAccountBalanceToday;
+    if (typeof updateBalance !== 'function') return toast('Account balance service is not ready', 'error');
+    try {
+      await updateBalance(balanceTodayInput.dataset.accountBalanceToday, balanceTodayInput.value);
+      toast('Balance today updated');
+    } catch (err: any) {
+      toast(err.message || 'Could not update balance today', 'error');
+      render({ keepScroll: true });
+    }
+    return;
+  }
   if (ev.target.id === 'tcFiles' && ev.target.files.length) { const fs = [...ev.target.files]; ev.target.value = ''; addCertFiles(fs, fyOf(S.tdsp.ym + '-01'), quarterOf(S.tdsp.ym + '-01')); }
   const a = ev.target.closest && ev.target.closest('[data-tc-assign]');
   if (a && a.value) { const u = S.tdsp.unmatched[+a.dataset.tcAssign]; const [form, pid] = a.value.split('|'); saveCert(u.fy, u.q, form, pid, u.meta); S.tdsp.unmatched.splice(+a.dataset.tcAssign, 1); Store.persist(); render({ keepScroll: true }); toast('Assigned'); }
