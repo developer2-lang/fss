@@ -869,6 +869,7 @@ function computeUiOrderBookRows(
     ...Object.fromEntries(monthKeys.map(month => [month, Math.round(Number(row[month]) * 100) / 100])),
     fy_to_date: Math.round(Number(row.fy_to_date) * 100) / 100
   }));
+}
 // Convert Supabase fss.proforma_invoices rows into CRM PI format
 export function convertFssPIToLocal(
   spi: any,
@@ -2564,6 +2565,7 @@ export const App: React.FC = () => {
 
         render({ keepScroll: true });
         void syncCreditedDebitedFromEntries(Store.data?.entries || []);
+        await syncCashOutflowSummary();
       }
 
       setCloudStatus(prev => ({

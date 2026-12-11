@@ -652,11 +652,7 @@ const api = {
     } else {
       const deleteTransaction = typeof window !== 'undefined' && (window as any).__supabaseDeleteTransaction;
       if (typeof deleteTransaction === 'function') {
-        try {
-          await deleteTransaction(e.supabase_id || e.id, e);
-        } catch (err) {
-          console.warn('Supabase delete transaction warning (proceeding with local deletion):', err);
-        }
+        await deleteTransaction(e.supabase_id || e.id, e);
       }
 
       const formDeletes = [
@@ -792,13 +788,9 @@ const api = {
     }
     const deleteTransaction = typeof window !== 'undefined' && (window as any).__supabaseDeleteTransaction;
     if (typeof deleteTransaction === 'function') {
-      try {
-        await deleteTransaction(e.supabase_id || e.id, e, {
-          skipRefresh: options.skipRefresh
-        });
-      } catch (err) {
-        console.warn('Could not delete transaction from Supabase during purge (proceeding with local purge):', err);
-      }
+      await deleteTransaction(e.supabase_id || e.id, e, {
+        skipRefresh: options.skipRefresh
+      });
     }
     if (typeof window !== 'undefined') {
       (window as any).__excludeLedgerTransactionFromSummary?.(e.supabase_id || e.id);
