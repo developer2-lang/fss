@@ -5425,7 +5425,7 @@ PAGES.cashflow = {
           data-period-from="${esc(from)}"
           data-period-to="${esc(to)}"
           title="Click to view ${esc(accountNode.label)} activity ${esc(label)}"
-          style="cursor:pointer;"><button type="button" aria-label="${esc(accountNode.label)} balance ${esc(label)}" style="display:block;width:100%;border:0;background:none;color:inherit;padding:0;text-align:right;font:inherit;cursor:pointer;">${money(amount)}</button></td>`;
+          style="cursor:pointer;"><button type="button" aria-label="${esc(accountNode.label)} balance ${esc(label)}" style="display:block;width:100%;border:0;background:none;color:inherit;padding:0;text-align:right;font:inherit;cursor:pointer;">${money(Math.abs(amount))}</button></td>`;
       };
       return periods.map((period: any, index: number) =>
         balanceCell(accountNode.vals[index], period.from, period.to < TODAY ? period.to : TODAY, period.label)
