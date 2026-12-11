@@ -637,6 +637,7 @@ const api = {
         throw sbErr;
       }
     }
+    await syncPIOutstandingToSupabase([before?.piId, savedEntry?.piId]);
     return savedEntry;
   },
   async softDelete(id) {
@@ -701,6 +702,7 @@ const api = {
     Object.assign(e, { deleted: true, deletedBy: api.me().id, deletedAt: nowISO() });
     await api.log('delete', 'entries', id, describe('entries', e), null, { before, after: JSON.parse(JSON.stringify(e)) });
     Store.persist();
+    await syncPIOutstandingToSupabase([e.piId]);
     if (e.type !== 'transfer') {
       try {
         await (window as any).__refreshSupabaseAuditLogs?.();
@@ -735,6 +737,7 @@ const api = {
     await api.log('restore', 'entries', id, describe('entries', e), null, { before, after: JSON.parse(JSON.stringify(e)) });
     Store.persist();
     syncDisplayedAccountBalances();
+    await syncPIOutstandingToSupabase([e.piId]);
   },
   async purge(id, options: { skipRefresh?: boolean; deferPersist?: boolean } = {}) {
     api.guard('entry.purge');
@@ -797,6 +800,7 @@ const api = {
     }
     Store.data.entries = Store.data.entries.filter(x => x.id !== id);
     ledgerRecords = (ledgerRecords || []).filter((r: any) => String(r.id) !== String(id) && String(r.supabase_id) !== String(e.supabase_id));
+    await syncPIOutstandingToSupabase([e.piId]);
     await api.log('delete', 'entries', id, `Permanently deleted · ${describe('entries', e)}`, null, { before, after: null });
     if (!options.deferPersist) Store.persist();
   },
@@ -1148,6 +1152,21 @@ function entryFromRecurring(rec, period, dueDate, taxable) {
   if (rec.categoryId === 'cat_sal' || rec.categoryId === 'cat_ceo') v.description = 'Salary – ' + monthLabel(period, true);
   if (rec.type === 'inflow') { const pi = api.list('pis').find(p => p.clientId === rec.partyId && ymOf(p.date) === period && Sales.piState(p).outstanding > 0); if (pi) { v.piId = pi.id; v.refNo = pi.taxInvoiceNo || pi.piNo; } }
   return v;
+}
+
+async function syncPIOutstandingToSupabase(piIds: any[]) {
+  if (typeof window === 'undefined') return;
+  const syncOutstanding = (window as any).__supabaseSyncPIOutstanding;
+  if (typeof syncOutstanding !== 'function') return;
+
+  for (const piId of [...new Set(piIds.filter(Boolean))]) {
+    try {
+      await syncOutstanding(piId);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      toast(`PI outstanding could not be updated in Supabase: ${message}`, 'error');
+    }
+  }
 }
 
 /* ----------------------------- orders, PIs & targets ----------------------------- */
@@ -7417,6 +7436,7 @@ const ACT = {
         Store.data.supabaseTransactionIds = [];
         Store.data.authoritativeAccountTransactions = [];
       }
+      await syncPIOutstandingToSupabase((Store.data?.pis || []).map((pi: any) => pi.id));
       ledgerRecords = [];
       excludedLedgerTransactionIds.clear();
       closeDrawer();
@@ -10893,6 +10913,7 @@ function creditNoteModal(piId) {
     try {
       assertGstOpen([ymOf(date)], 'credit notes');
       await api.create('creditNotes', { piId, clientId: pi.clientId, date, cnNo: $('#cnNo', ov).value.trim(), taxable: amt, gstRate: pi.gstRate, gstType: pi.gstType, gstAmount: r2(amt * pi.gstRate / 100), reason: $('#cnWhy', ov).value, deleted: false }, { summary: `Credit note ${$('#cnNo', ov).value.trim()} · ${money(amt)} against ${pi.taxInvoiceNo}` });
+      await syncPIOutstandingToSupabase([piId]);
       ov.remove(); toast('Credit note saved'); openPI(piId);
     } catch (err) { toast(err.message, 'error'); }
   });
@@ -11634,6 +11655,7 @@ if (typeof window !== 'undefined') {
       Store.data.supabaseTransactionIds = [];
       Store.data.authoritativeAccountTransactions = [];
     }
+    await syncPIOutstandingToSupabase((Store.data?.pis || []).map((pi: any) => pi.id));
     ledgerRecords = [];
     excludedLedgerTransactionIds.clear();
     Store.persist();

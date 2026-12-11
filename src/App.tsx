@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react';
-import { boot, go, route, render, S, api, Store, FileStore, PAYMENT_MODES, getCashflowSummaryUiRows, computeCashflowInflowRows, computeCashflowPeopleRows, computeCashflowOutflowProjectCostRows, computeCashflowOutflowCapexRows, computeCashflowOutflowFinancingAndOwnerRows, computeCashflowOutflowOfficeFixedRows, computeCashflowOutflowOfficeVariableRows, computeCashflowOutflowTravelRows, computeCashflowOutflowProfessionalAdminRows, computeCashflowOutflowTaxStatutoryRows } from './lib/coreEngine';
+import { boot, go, route, render, S, api, Store, FileStore, Sales, PAYMENT_MODES, getCashflowSummaryUiRows, computeCashflowInflowRows, computeCashflowPeopleRows, computeCashflowOutflowProjectCostRows, computeCashflowOutflowCapexRows, computeCashflowOutflowFinancingAndOwnerRows, computeCashflowOutflowOfficeFixedRows, computeCashflowOutflowOfficeVariableRows, computeCashflowOutflowTravelRows, computeCashflowOutflowProfessionalAdminRows, computeCashflowOutflowTaxStatutoryRows } from './lib/coreEngine';
 import { FssTransactionInput, FormAttachmentBucket, SupabaseService, isSupabaseConfigured, STATE_NAME_TO_CODE, STATE_CODE_TO_NAME, computeByAccountCreditedDebitedRows } from './lib/supabase';
 import { AddClientModal } from './components/AddClientModal';
 import { AddVendorModal } from './components/AddVendorModal';
@@ -918,6 +918,7 @@ export function convertFssPIToLocal(
       ? 'none'
       : 'intra';
   const total = Number(spi.total_amount ?? (taxable + gstAmount));
+  const outstanding = Number(spi.outstanding ?? total);
   const tdsAmount = Number(spi.tds_amount ?? match?.tdsAmount ?? 0);
   const tdsRate = Number(match?.tdsRate ?? (taxable > 0 && tdsAmount > 0 ? Math.round((tdsAmount / taxable) * 100) : 10));
 
@@ -933,6 +934,7 @@ export function convertFssPIToLocal(
     milestone: match?.milestone || 'Milestone 1',
     taxable,
     total,
+    outstanding,
     gstRate,
     gstType,
     gstAmount,
@@ -1960,6 +1962,7 @@ export const App: React.FC = () => {
     if (!isSupabaseConfigured) return;
     try {
       const supabasePis = await SupabaseService.loadProformaInvoicesFromSupabase();
+      let outstandingSyncError: string | null = null;
       if (supabasePis && Store.data) {
         const existingPis = Store.data.pis || [];
         Store.data.pis = supabasePis.map((spi: any) =>
@@ -1973,6 +1976,12 @@ export const App: React.FC = () => {
         );
         Store.persist();
         render({ keepScroll: true });
+        try {
+          await (window as any).__supabaseSyncAllPIOutstanding?.();
+        } catch (error) {
+          outstandingSyncError = error instanceof Error ? error.message : String(error);
+          console.error('Could not sync PI outstanding amounts to Supabase:', error);
+        }
       }
 
       setCloudStatus(prev => ({
@@ -1981,7 +1990,7 @@ export const App: React.FC = () => {
         syncing: false,
         piCount: (supabasePis || []).length,
         lastSynced: new Date().toLocaleTimeString(),
-        error: null
+        error: outstandingSyncError
       }));
     } catch (err: any) {
       console.error('Error syncing Supabase proforma invoices:', err);
@@ -3151,6 +3160,26 @@ export const App: React.FC = () => {
       };
 
       // 10b. Register global Supabase proforma invoice saver for the core UI form
+      (window as any).__supabaseSyncPIOutstanding = async (piId: string) => {
+        if (!isSupabaseConfigured) return;
+        const pi = (Store.data?.pis || []).find((item: any) =>
+          String(item.id) === String(piId) || String(item.supabase_id) === String(piId)
+        );
+        if (!pi?.supabase_id) return;
+        const outstanding = Sales.piState(pi).outstanding;
+        await SupabaseService.updateProformaInvoiceOutstanding(String(pi.supabase_id), outstanding);
+        pi.outstanding = outstanding;
+        Store.persist();
+      };
+
+      (window as any).__supabaseSyncAllPIOutstanding = async () => {
+        for (const pi of Store.data?.pis || []) {
+          if (pi.supabase_id) {
+            await (window as any).__supabaseSyncPIOutstanding(pi.id);
+          }
+        }
+      };
+
       (window as any).__supabaseSavePI = async (piData: any) => {
         if (!isSupabaseConfigured) {
           console.warn('Supabase is not configured yet in .env; saving in local offline mode.');
@@ -3158,7 +3187,7 @@ export const App: React.FC = () => {
         }
         const isNewPI = !piData.supabase_id;
         const res = await SupabaseService.saveProformaInvoice(
-          piData,
+          { ...piData, outstanding: Sales.piState(piData).outstanding },
           Store.data?.orders || []
         );
         if (!res?.id) throw new Error('Supabase did not return the saved proforma invoice.');
@@ -4494,9 +4523,21 @@ export const App: React.FC = () => {
 
       // 13. Check connection and load data from fss tables
       if (isSupabaseConfigured) {
-        const isConn = await SupabaseService.testConnection();
+        let isConn = false;
+        let connectionError: string | null = null;
+        try {
+          isConn = await SupabaseService.testConnection();
+        } catch (error) {
+          connectionError = error instanceof Error ? error.message : String(error);
+          console.error('Supabase connection test failed:', error);
+        }
         if (mounted) {
-          setCloudStatus(prev => ({ ...prev, connected: isConn }));
+          setCloudStatus(prev => ({
+            ...prev,
+            connected: isConn,
+            syncing: isConn ? prev.syncing : false,
+            error: isConn ? prev.error : (connectionError || 'Could not read fss_table_transactions from Supabase.')
+          }));
         }
 
         if (isConn) {
@@ -4617,6 +4658,8 @@ export const App: React.FC = () => {
       delete (window as any).__supabaseDeleteOrder;
       delete (window as any).__supabaseLoadOrderIdsWithPIs;
       delete (window as any).__supabaseSavePI;
+      delete (window as any).__supabaseSyncPIOutstanding;
+      delete (window as any).__supabaseSyncAllPIOutstanding;
       delete (window as any).__supabaseDeletePI;
       delete (window as any).__supabaseDeleteAllPIs;
       delete (window as any).__supabaseDeleteAllOrders;

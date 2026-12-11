@@ -1798,16 +1798,13 @@ export const SupabaseService = {
   },
 
   /**
-   * Test connection directly against the fss_client table
+   * Test access to the canonical transaction table used by account balances.
    */
   async testConnection(): Promise<boolean> {
     if (!supabase) return false;
-    try {
-      const { error } = await supabase.from('fss_client').select('id').limit(1);
-      return !error;
-    } catch {
-      return false;
-    }
+    const { error } = await supabase.from('fss_table_transactions').select('id').limit(1);
+    if (error) throw new Error(`Supabase connection test failed on fss_table_transactions: ${error.message}`);
+    return true;
   },
 
   /**
@@ -3446,6 +3443,23 @@ export const SupabaseService = {
     }
   },
 
+  attachCategoryLookupRelations(category: any, lookups: any): any {
+    const findById = (rows: any[], id: number | null | undefined) => {
+      if (id == null) return null;
+      return rows.find(row => Number(row.id) === Number(id)) || null;
+    };
+
+    return {
+      ...category,
+      fss_type: findById(lookups.types, category.type_id),
+      fss_category_summary_bucket: findById(lookups.summaryBuckets, category.summary_bucket_id),
+      fss_category_group: findById(lookups.groups, category.group_id),
+      fss_category_linked_to: findById(lookups.linkedTo, category.linked_to_id),
+      fss_category_nature: findById(lookups.natures, category.nature_id),
+      fss_category_tds_section: findById(lookups.tdsSections, category.tds_section_id)
+    };
+  },
+
   /**
    * Helper to resolve category foreign key references into Supabase column values
    */
@@ -3666,11 +3680,11 @@ export const SupabaseService = {
         .from('fss_categories')
         .update(payload)
         .eq('id', existingId)
-        .select('*, fss_type(name), fss_category_summary_bucket(name), fss_category_group(name), fss_category_linked_to(name), fss_category_nature(name), fss_category_tds_section(code, description)')
+        .select('*')
         .maybeSingle();
 
       if (!updateErr && updated) {
-        category = updated;
+        category = this.attachCategoryLookupRelations(updated, lookups);
       }
     }
 
@@ -3687,11 +3701,11 @@ export const SupabaseService = {
           .from('fss_categories')
           .update(payload)
           .eq('id', existingRow.id)
-          .select('*, fss_type(name), fss_category_summary_bucket(name), fss_category_group(name), fss_category_linked_to(name), fss_category_nature(name), fss_category_tds_section(code, description)')
+          .select('*')
           .maybeSingle();
 
         if (!updateNameErr && updatedByName) {
-          category = updatedByName;
+          category = this.attachCategoryLookupRelations(updatedByName, lookups);
         }
       }
     }
@@ -3701,14 +3715,14 @@ export const SupabaseService = {
       const { data: inserted, error: insertErr } = await supabase
         .from('fss_categories')
         .insert([payload])
-        .select('*, fss_type(name), fss_category_summary_bucket(name), fss_category_group(name), fss_category_linked_to(name), fss_category_nature(name), fss_category_tds_section(code, description)')
+        .select('*')
         .single();
 
       if (insertErr) {
         console.error('fss_categories insert error:', insertErr);
         throw new Error(`Failed to save category: ${insertErr.message}`);
       }
-      category = inserted;
+      category = this.attachCategoryLookupRelations(inserted, lookups);
     }
 
     if (!category || !category.id) {
@@ -3719,20 +3733,21 @@ export const SupabaseService = {
   },
 
   /**
-   * Loads all categories from fss_categories with lookup joins
+   * Loads categories and resolves their lookup rows without PostgREST joins.
    */
   async loadCategoriesFromSupabase(): Promise<any[]> {
     if (!supabase) throw new Error('Supabase is not configured; cannot load categories.');
     try {
       const { data: cats, error: catErr } = await supabase
         .from('fss_categories')
-        .select('*, fss_type(name), fss_category_summary_bucket(name), fss_category_group(name), fss_category_linked_to(name), fss_category_nature(name), fss_category_tds_section(code, description)')
+        .select('*')
         .order('id', { ascending: true });
 
       if (catErr) {
         throw new Error(`Failed to load categories from Supabase: ${catErr.message}`);
       }
-      return cats || [];
+      const lookups = await this.loadCategoryLookups();
+      return (cats || []).map((category: any) => this.attachCategoryLookupRelations(category, lookups));
     } catch (err) {
       console.error('Error in loadCategoriesFromSupabase:', err);
       throw err;
@@ -3822,7 +3837,7 @@ export const SupabaseService = {
         const { data: inserted, error: insertErr } = await supabase
           .from('fss_categories')
           .insert(toInsertPayloads)
-          .select('*, fss_type(name), fss_category_summary_bucket(name), fss_category_group(name), fss_category_linked_to(name), fss_category_nature(name), fss_category_tds_section(code, description)');
+          .select('*');
 
         if (insertErr) {
           console.error('Batch insert into fss_categories error:', insertErr);
@@ -3831,7 +3846,7 @@ export const SupabaseService = {
             if (toInsertRefs[idx]) {
               toInsertRefs[idx].supabase_id = ins.id;
             }
-            syncedCats.push(ins);
+            syncedCats.push(this.attachCategoryLookupRelations(ins, lookups));
           });
         }
       } catch (batchErr) {
@@ -4430,6 +4445,7 @@ export const SupabaseService = {
       gst_type: gstType,
       gst_amount: gstAmount,
       tds_amount: tdsAmount,
+      outstanding: Math.max(0, Math.round(Number(piData.outstanding ?? (preGstAmount + gstAmount)) * 100) / 100),
       notes: piData.notes || null,
       attachments: persistedStorageAttachments(piData.attachments),
       status: String(piData.status || 'issued'),
@@ -4486,6 +4502,21 @@ export const SupabaseService = {
       .single();
     if (insertErr) throw new Error(`Could not save PI to Supabase: ${insertErr.message}`);
     return inserted;
+  },
+
+  async updateProformaInvoiceOutstanding(id: string, outstanding: number): Promise<number> {
+    if (!supabase) throw new Error('Supabase is not configured.');
+    const value = Math.max(0, Math.round(Number(outstanding) * 100) / 100);
+    const { data, error } = await supabase
+      .from('proforma_invoices')
+      .update({ outstanding: value, updated_at: new Date().toISOString() })
+      .eq('id', id)
+      .select('id, outstanding')
+      .maybeSingle();
+
+    if (error) throw new Error(`Could not update PI outstanding in Supabase: ${error.message}`);
+    if (!data) throw new Error(`No proforma invoice with Supabase ID ${id} was updated.`);
+    return Number(data.outstanding);
   },
 
   /**
