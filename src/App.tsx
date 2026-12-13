@@ -1922,15 +1922,21 @@ export const App: React.FC = () => {
       const supabaseOrders = await SupabaseService.loadOrdersFromSupabase();
       if (supabaseOrders && Store.data) {
         const existingOrders = Store.data.orders || [];
-        Store.data.orders = supabaseOrders.map((so: any) =>
-          convertFssOrderToLocal(
-            so,
-            existingOrders,
-            Store.data.parties || [],
-            Store.data.projects || [],
-            Store.data.departments || []
-          )
-        );
+        if (supabaseOrders.length > 0) {
+          Store.data.orders = supabaseOrders.map((so: any) =>
+            convertFssOrderToLocal(
+              so,
+              existingOrders,
+              Store.data.parties || [],
+              Store.data.projects || [],
+              Store.data.departments || []
+            )
+          );
+        } else if (validOrders.length > 0) {
+          Store.data.orders = validOrders;
+        } else {
+          Store.data.orders = [];
+        }
         Store.persist();
         render({ keepScroll: true });
       }
@@ -1941,14 +1947,12 @@ export const App: React.FC = () => {
         syncing: false,
         orderCount: supabaseOrders.length,
         lastSynced: new Date().toLocaleTimeString(),
-        error: null
+        error: supabaseOrders.length === 0 && validOrders.length > 0
+          ? `Supabase returned no orders; kept ${validOrders.length} locally saved order${validOrders.length === 1 ? '' : 's'}. Check the Supabase project and API access.`
+          : null
       }));
     } catch (err: any) {
       console.error('Error syncing Supabase orders:', err);
-      if (Store.data) {
-        Store.data.orders = [];
-        render({ keepScroll: true });
-      }
       setCloudStatus(prev => ({
         ...prev,
         syncing: false,
