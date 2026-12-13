@@ -653,7 +653,7 @@ export function convertFssOrderToLocal(
 
   // Details from child relation fss_table_order_details
   const det = Array.isArray(so.fss_table_order_details)
-    ? so.fss_table_order_details[0]
+    ? (so.fss_table_order_details[0] || {})
     : (so.fss_table_order_details || {});
 
   // Departments from child relation fss_table_order_departments
