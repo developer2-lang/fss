@@ -206,6 +206,10 @@ const CASH_OUTFLOW_MONTH_COLS = [
   'jan_26', 'feb_26', 'mar_26', 'apr_26', 'may_26', 'jun_26',
   'jul_26', 'aug_26', 'sep_26', 'oct_26', 'nov_26', 'dec_26'
 ];
+const OPERATION_COST_MONTH_COLS = [
+  'jan26', 'feb26', 'mar26', 'apr26', 'may26', 'jun26',
+  'jul26', 'aug26', 'sep26', 'oct26', 'nov26', 'dec26'
+];
 
 function buildCashOutflowSummaryRows(uiRows: any[] = []) {
   const normalized = (value: any) => String(value || '').toLowerCase().replace(/[–—]/g, '-').replace(/\s+/g, ' ').trim();
@@ -262,6 +266,41 @@ function buildCashOutflowSummaryRows(uiRows: any[] = []) {
       : null;
   }
   return [...summaryRows, totalRow];
+}
+
+function buildOperationCostRows(uiRows: any[] = []) {
+  const normalize = (value: any) => String(value || '').toLowerCase().replace(/[–—]/g, '-').replace(/\s+/g, ' ').trim();
+  const categories = ['Operating costs', 'People', 'Office – Fixed', 'Office – Variable', 'Travel', 'Professional & Admin'];
+  const rowsByCategory = new Map(uiRows.map(row => [normalize(row.category), row]));
+  const rows = categories.map((category, sort_order) => {
+    const uiRow = rowsByCategory.get(normalize(category));
+    if (!uiRow) {
+      throw new Error(`Could not read "${category}" from the operation cost statement; Supabase was not changed.`);
+    }
+
+    const row: Record<string, any> = { category, sort_order };
+    for (const month of OPERATION_COST_MONTH_COLS) {
+      if (!Object.prototype.hasOwnProperty.call(uiRow, month)) {
+        row[month] = null;
+        continue;
+      }
+      const value = Number(uiRow[month]);
+      if (!Number.isFinite(value)) {
+        throw new Error(`Invalid ${month} value for "${category}"; Supabase was not changed.`);
+      }
+      row[month] = Math.round(value * 100) / 100;
+    }
+    row.fy_to_date = Math.round(OPERATION_COST_MONTH_COLS.slice(3).reduce((sum, month) => sum + Number(row[month] || 0), 0) * 100) / 100;
+    return row;
+  });
+
+  const totalFyToDate = Number(rows[0].fy_to_date || 0);
+  for (const row of rows) {
+    row.shares = totalFyToDate > 0
+      ? Math.round((Number(row.fy_to_date || 0) / totalFyToDate) * 1000) / 10
+      : 0;
+  }
+  return rows;
 }
 
 // Convert Supabase fss_client and fss_client_people rows into CRM party format
@@ -1114,7 +1153,7 @@ export const App: React.FC = () => {
   const syncCashOutflowSummary = useCallback(async () => {
     const sync = async () => {
       if (!Store.data) throw new Error('Cashflow data is not loaded.');
-      const { outflowRows: uiRows, statementRows } = getCashflowSummaryUiRows({ useStoredSummary: false });
+      const { outflowRows: uiRows, statementRows, operationCostRows: operationCostUiRows } = getCashflowSummaryUiRows({ useStoredSummary: false });
       const uiRowsByName = new Map(uiRows.map(row => [String(row.category_name || '').trim().toLowerCase(), row]));
       const statementCategories = ['Operating costs', 'Project costs', 'Tax & statutory', 'Capex', 'Financing & owner'];
       const requiredMonths = CASH_OUTFLOW_MONTH_COLS.slice(3, 11);
@@ -1145,7 +1184,10 @@ export const App: React.FC = () => {
 
       Store.data.fss_cash_flow_statement = await SupabaseService.syncCashflowStatementToSupabase(statementRows);
       const rows = buildCashOutflowSummaryRows(uiRows);
-      const syncedRows = await SupabaseService.syncOperationCostToSupabase(rows);
+      const syncedRows = await SupabaseService.syncCashOutflowSummaryToSupabase(rows);
+      Store.data.fss_outflow_operation_cost = await SupabaseService.syncOperationCostToSupabase(
+        buildOperationCostRows(operationCostUiRows)
+      );
       Store.data.fss_cash_outflow = syncedRows;
       return syncedRows;
     };
@@ -2200,7 +2242,7 @@ export const App: React.FC = () => {
         return [];
       });
       const currentFy = (typeof S !== 'undefined' && S.fy) ? S.fy : 2026;
-      let [result, peopleRows, peopleReport, projectCostRows, capexRows, financingAndOwnerRows, officeFixedRows, officeVariableRows, travelRows, professionalAdminRows, taxStatutoryRows, cashOutflowSummaryRows, cashflowStatementRows, byAccountCreditedDebitedRows] = await Promise.all([
+      let [result, peopleRows, peopleReport, projectCostRows, capexRows, financingAndOwnerRows, officeFixedRows, officeVariableRows, travelRows, professionalAdminRows, taxStatutoryRows, cashOutflowSummaryRows, operationCostRows, cashflowStatementRows, byAccountCreditedDebitedRows] = await Promise.all([
         SupabaseService.loadAllCashflowInflowFromSupabase(),
         SupabaseService.loadPeopleFromSupabase(),
         SupabaseService.loadPeopleReportFromSupabase(),
@@ -2213,6 +2255,7 @@ export const App: React.FC = () => {
         SupabaseService.loadProfessionalAdminFromSupabase(),
         SupabaseService.loadTaxStatutoryFromSupabase(),
         SupabaseService.loadCashOutflowSummaryFromSupabase(),
+        SupabaseService.loadOperationCostFromSupabase(),
         SupabaseService.loadCashflowStatementFromSupabase(),
         SupabaseService.loadByAccountCreditedDebitedFromSupabase(currentFy)
       ]);
@@ -2544,6 +2587,7 @@ export const App: React.FC = () => {
         Store.data.fss_outflow_oc_professional_admin = finalProfessionalAdminRows;
         Store.data.fss_outflow_tax_statutory = finalTaxStatutoryRows;
         Store.data.fss_cash_outflow = cashOutflowSummaryRows;
+        Store.data.fss_outflow_operation_cost = operationCostRows;
         Store.data.fss_cash_flow_statement = cashflowStatementRows;
         // Use By Account – Credited & Debited loaded directly from Supabase
         Store.data.fss_by_account_credited_debited = byAccountCreditedDebitedRows;
@@ -2670,6 +2714,7 @@ export const App: React.FC = () => {
     let mounted = true;
     let cashflowDebounceTimer: any = null;
     let auditRealtimeChannel: any = null;
+    let transactionRealtimeChannel: any = null;
     (window as any).__reportAccountSummarySyncError = (error: any) => {
       if (!mounted) return;
       setCloudStatus(prev => ({
@@ -2815,7 +2860,7 @@ export const App: React.FC = () => {
       };
       (window as any).__fssQueryTransactions = (filters: any) => SupabaseService.queryFssTransactions(filters);
       (window as any).__fssDeleteTransaction = async (id: string) => {
-        await SupabaseService.deleteFssTransaction(id);
+        await SupabaseService.deleteTransaction(id);
         (window as any).__excludeLedgerTransactionFromSummary?.(id);
         if (Store.data?.entries) {
           Store.data.entries = Store.data.entries.filter((e: any) =>
@@ -2839,8 +2884,8 @@ export const App: React.FC = () => {
           return { success: false, total: 0, inserted: 0 };
         }
         const entries = Store.data?.entries || [];
-        const valid = entries.filter((e: any) => e.date && !e.deleted && e.type !== 'transfer');
-        (window as any).IuovaCore?.toast?.(`Storing ${valid.length} transactions into Supabase fss_transactions...`);
+        const valid = entries.filter((e: any) => e.date && !e.deleted);
+        (window as any).IuovaCore?.toast?.(`Storing ${valid.length} transactions into Supabase fss.fss_table_transactions...`);
 
         const res = await SupabaseService.syncUiTransactionsToFssTransactions(entries, {
           force: opts?.force ?? true,
@@ -2850,7 +2895,8 @@ export const App: React.FC = () => {
         });
 
         if (res.success) {
-          (window as any).IuovaCore?.toast?.(`✓ Successfully stored ${res.inserted || valid.length} transactions in Supabase table fss_transactions!`, 'good');
+          await loadSupabaseTransactions();
+          (window as any).IuovaCore?.toast?.(`✓ Successfully stored ${res.inserted || valid.length} transactions in Supabase table fss.fss_table_transactions!`, 'good');
           setCloudStatus(prev => ({
             ...prev,
             connected: true,
@@ -4417,6 +4463,20 @@ export const App: React.FC = () => {
               error: auditError?.message || 'Could not load the Supabase audit log.'
             }));
           }
+          try {
+            transactionRealtimeChannel = SupabaseService.subscribeToTransactions(() => {
+              if (!mounted) return;
+              void loadSupabaseTransactions();
+            }, (status: string) => {
+              if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+                const message = `Supabase transaction realtime subscription failed (${status}).`;
+                console.error(message);
+                setCloudStatus(prev => ({ ...prev, error: message }));
+              }
+            });
+          } catch (transactionRealtimeError: any) {
+            console.error('Could not initialize Supabase transaction realtime:', transactionRealtimeError);
+          }
           isHydratingSupabase.current = true;
           try {
             await Promise.all([
@@ -4446,6 +4506,7 @@ export const App: React.FC = () => {
     return () => {
       mounted = false;
       SupabaseService.removeAuditLogSubscription(auditRealtimeChannel);
+      SupabaseService.removeTransactionSubscription(transactionRealtimeChannel);
       if (cashflowDebounceTimer) clearTimeout(cashflowDebounceTimer);
       delete (window as any).__writeSupabaseAuditLog;
       delete (window as any).__refreshSupabaseAuditLogs;
@@ -4679,7 +4740,7 @@ export const App: React.FC = () => {
                   People Outflow: <code>fss_outflow_oc_people</code> ({cloudStatus.peopleCount ?? '—'}), <code>fss_outflow_oc_people_report</code> (View).
                 </p>
                 <div style={{ marginTop: '8px', fontSize: '12px', color: 'var(--muted)' }}>
-                  Target tables: <code>public.fss_operation_receipts</code>, <code>public.fss_income</code>, <code>public.fss_financing</code>, <code>public.fss_cash_inflow</code>, <code>public.fss_outflow_oc_people</code>, <code>public.fss_table_transactions</code>, <code>public.fss_table_orders</code>, <code>public.fss_client</code>, <code>public.fss_vendor</code>, <code>public.fss_employe</code>, <code>public.fss_other_parties</code>, <code>public.fss_projects</code>, <code>public.fss_departments</code>, <code>public.fss_bank_accounts</code>, <code>public.fss_categories</code>
+                  Target tables: <code>fss.fss_operation_receipts</code>, <code>fss.fss_income</code>, <code>fss.fss_financing</code>, <code>fss.fss_cash_inflow</code>, <code>fss.fss_outflow_oc_people</code>, <code>public.fss_table_transactions</code>, <code>public.fss_table_orders</code>, <code>public.fss_client</code>, <code>public.fss_vendor</code>, <code>public.fss_employe</code>, <code>public.fss_other_parties</code>, <code>public.fss_projects</code>, <code>public.fss_departments</code>, <code>public.fss_bank_accounts</code>, <code>public.fss_categories</code>
                 </div>
               </div>
 
