@@ -1916,9 +1916,6 @@ export const App: React.FC = () => {
       setCloudStatus(prev => ({ ...prev, syncing: true, error: null }));
       const localOrders = Store.data?.orders || [];
       const validOrders = localOrders.filter((o: any) => o.orderNo && !o.deleted);
-      await SupabaseService.syncOrderBooksFromUi(
-        computeUiOrderBookRows(localOrders, Store.data.parties || [], Store.data.departments || [])
-      );
       const supabaseOrders = await SupabaseService.loadOrdersFromSupabase();
       if (supabaseOrders && Store.data) {
         const existingOrders = Store.data.orders || [];
@@ -1941,15 +1938,29 @@ export const App: React.FC = () => {
         render({ keepScroll: true });
       }
 
+      let orderBookSyncWarning: string | null = null;
+      try {
+        await SupabaseService.syncOrderBooksFromUi(
+          computeUiOrderBookRows(
+            Store.data?.orders || localOrders,
+            Store.data?.parties || [],
+            Store.data?.departments || []
+          )
+        );
+      } catch (syncErr: any) {
+        console.error('Error syncing Supabase order books:', syncErr);
+        orderBookSyncWarning = syncErr.message || 'Could not refresh Supabase order-book summaries.';
+      }
+
       setCloudStatus(prev => ({
         ...prev,
         connected: true,
         syncing: false,
         orderCount: supabaseOrders.length,
         lastSynced: new Date().toLocaleTimeString(),
-        error: supabaseOrders.length === 0 && validOrders.length > 0
+        error: orderBookSyncWarning || (supabaseOrders.length === 0 && validOrders.length > 0
           ? `Supabase returned no orders; kept ${validOrders.length} locally saved order${validOrders.length === 1 ? '' : 's'}. Check the Supabase project and API access.`
-          : null
+          : null)
       }));
     } catch (err: any) {
       console.error('Error syncing Supabase orders:', err);
