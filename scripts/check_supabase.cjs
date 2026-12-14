@@ -18,6 +18,7 @@ async function check() {
     'fss_outflow_oc_office_fixed',
     'fss_outflow_oc_office_variable'
   ];
+  
 
   for (const t of tables) {
     const { data, error } = await supabase.from(t).select('*');
