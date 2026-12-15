@@ -5218,6 +5218,267 @@ export const SupabaseService = {
     return transactions;
   },
 
+  buildTrashEntryPayload(
+    entry: any,
+    options: { deletedBy?: string | null; deletedByName?: string | null } = {}
+  ): Record<string, any> {
+    const storeData = (typeof window !== 'undefined' && (window as any).Store?.data) || {};
+    const parties: any[] = storeData.parties || [];
+    const projects: any[] = storeData.projects || [];
+    const departments: any[] = storeData.departments || [];
+    const categories: any[] = storeData.categories || [];
+    const accounts: any[] = storeData.accounts || [];
+
+    const rawType = String(entry?.type || entry?.transaction_type || '').toLowerCase();
+    const entryType: 'inflow' | 'outflow' | 'transfer' = rawType.includes('transfer')
+      ? 'transfer'
+      : rawType.includes('inflow')
+        ? 'inflow'
+        : 'outflow';
+    const sourceTable = entryType === 'transfer' ? 'fss_by_account_transfer' : 'fss_table_transactions';
+    const sourceRecordId = String(
+      entry?.supabase_id || entry?.supabase_fss_transaction_id || entry?.id || ''
+    ).trim() || null;
+
+    const findName = (list: any[], id: any) => {
+      if (!id) return '';
+      const found = list.find((item: any) => String(item.id) === String(id) || String(item.supabase_id || '') === String(id));
+      return found?.name || '';
+    };
+
+    const categoryName = String(
+      entry?.categoryName || entry?.category || findName(categories, entry?.categoryId) || ''
+    ).trim();
+    const partyName = String(
+      entry?.partyName || entry?.party_name || entry?.party || findName(parties, entry?.partyId) || ''
+    ).trim();
+    const departmentName = String(
+      entry?.departmentName || entry?.department || findName(departments, entry?.departmentId) || ''
+    ).trim();
+    const matchedProject = entry?.projectId
+      ? projects.find((p: any) => String(p.id) === String(entry.projectId) || String(p.supabase_id || '') === String(entry.projectId))
+      : null;
+    const projectName = String(entry?.projectName || entry?.project_name || matchedProject?.name || '').trim();
+    const projectCode = String(entry?.projectCode || entry?.project_code || matchedProject?.code || '').trim();
+    const accountName = String(
+      entry?.accountName || entry?.account_name || findName(accounts, entry?.accountId) || ''
+    ).trim();
+    const fromAccountName = String(
+      entry?.transferFromAccountName || entry?.transfer_from_account_name || accountName || ''
+    ).trim();
+    const toAccountName = String(
+      entry?.transferToAccountName || entry?.transfer_to_account_name || findName(accounts, entry?.toAccountId) || ''
+    ).trim();
+
+    const description = String(entry?.description || '').trim();
+    const categoryDescription = entryType === 'transfer'
+      ? ['Transfer', [fromAccountName, toAccountName].filter(Boolean).join(' → '), description].filter(Boolean).join(' · ')
+      : [categoryName || 'Entry', description].filter(Boolean).join(' · ');
+    const partyDisplay = entryType === 'transfer'
+      ? ([fromAccountName, toAccountName].filter(Boolean).join(' → ') || null)
+      : (partyName || null);
+
+    const entryDate = String(entry?.date || entry?.transaction_date || '').slice(0, 10) || null;
+    const absAmount = Math.abs(
+      Number(entry?.amount ?? entry?.net_cash ?? entry?.netCash) ||
+      ((Number(entry?.taxable) || 0) + (Number(entry?.gstAmount) || 0) - (Number(entry?.tdsAmount) || 0))
+    );
+    const roundedAmt = Math.round((Number.isFinite(absAmount) ? absAmount : 0) * 100) / 100;
+    const netCash = entryType === 'outflow' ? -roundedAmt : roundedAmt;
+
+    const rawDeletedBy = options.deletedBy ?? entry?.deletedBy ?? null;
+    const deletedByUuid = rawDeletedBy && UUID_PATTERN.test(String(rawDeletedBy)) ? String(rawDeletedBy) : null;
+    const deletedAt = entry?.deletedAt || new Date().toISOString();
+    const attachments = Array.isArray(entry?.attachments) ? entry.attachments : [];
+
+    let snapshot: Record<string, any> = {};
+    try {
+      snapshot = JSON.parse(JSON.stringify(entry || {}));
+    } catch {
+      snapshot = { ...(entry || {}) };
+    }
+    snapshot = {
+      ...snapshot,
+      type: entryType,
+      date: entryDate || snapshot.date || '',
+      categoryName: categoryName || snapshot.categoryName || '',
+      partyName: partyName || snapshot.partyName || undefined,
+      departmentName: departmentName || snapshot.departmentName || '',
+      projectName: projectName || snapshot.projectName || '',
+      projectCode: projectCode || snapshot.projectCode || '',
+      accountName: accountName || snapshot.accountName || '',
+      transferFromAccountName: entryType === 'transfer' ? (fromAccountName || snapshot.transferFromAccountName || '') : snapshot.transferFromAccountName,
+      transferToAccountName: entryType === 'transfer' ? (toAccountName || snapshot.transferToAccountName || '') : snapshot.transferToAccountName,
+      amount: roundedAmt,
+      deleted: true,
+      deletedAt,
+      deletedBy: rawDeletedBy || snapshot.deletedBy || null,
+      deletedByName: options.deletedByName || snapshot.deletedByName || null,
+      attachments
+    };
+
+    return {
+      source_table: sourceTable,
+      source_record_id: sourceRecordId,
+      entry_type: entryType,
+      entry_date: entryDate,
+      category_description: categoryDescription || null,
+      party: partyDisplay,
+      net_cash: netCash,
+      deleted_by: deletedByUuid,
+      deleted_at: deletedAt,
+      original_data: snapshot,
+      attachments,
+      restored_at: null,
+      restored_by: null
+    };
+  },
+
+  async loadTrashEntriesFromSupabase(): Promise<any[]> {
+    if (!supabase) throw new Error('Supabase is not configured');
+    const rows: any[] = [];
+    let from = 0;
+    const batchSize = 1000;
+
+    while (true) {
+      const { data, error } = await supabase
+        .from('trash_entries')
+        .select('*')
+        .is('restored_at', null)
+        .order('deleted_at', { ascending: false })
+        .range(from, from + batchSize - 1);
+      if (error) throw new Error(`Could not load fss.trash_entries from Supabase: ${error.message}`);
+      if (!data?.length) break;
+      rows.push(...data);
+      if (data.length < batchSize) break;
+      from += batchSize;
+    }
+
+    return rows;
+  },
+
+  async saveTrashEntryToSupabase(
+    entry: any,
+    options: { deletedBy?: string | null; deletedByName?: string | null } = {}
+  ): Promise<any> {
+    if (!supabase) throw new Error('Supabase is not configured.');
+    const payload = this.buildTrashEntryPayload(entry, options);
+
+    let existingId: string | null =
+      entry?.supabase_trash_id && UUID_PATTERN.test(String(entry.supabase_trash_id))
+        ? String(entry.supabase_trash_id)
+        : null;
+
+    if (!existingId && payload.source_record_id) {
+      const { data: existing, error: findErr } = await supabase
+        .from('trash_entries')
+        .select('id')
+        .eq('source_table', payload.source_table)
+        .eq('source_record_id', payload.source_record_id)
+        .is('restored_at', null)
+        .limit(1)
+        .maybeSingle();
+      if (!findErr && existing?.id) {
+        existingId = String(existing.id);
+      }
+    }
+
+    if (existingId) {
+      const { data: updated, error: updErr } = await supabase
+        .from('trash_entries')
+        .update(payload)
+        .eq('id', existingId)
+        .select('*')
+        .maybeSingle();
+      if (updErr) {
+        if (updErr.code === '42501' || /row-level security/i.test(updErr.message)) {
+          throw new Error('Supabase RLS denied writing to fss.trash_entries. Apply the 20261215000000_fss_trash_entries_permissions.sql migration in Supabase.');
+        }
+        throw new Error(`Could not update fss.trash_entries: ${updErr.message}`);
+      }
+      if (updated) return updated;
+    }
+
+    const generatedId = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : undefined;
+    const insertPayload = generatedId ? { id: generatedId, ...payload } : payload;
+    const { data: inserted, error: insErr } = await supabase
+      .from('trash_entries')
+      .insert(insertPayload)
+      .select('*')
+      .single();
+    if (insErr) {
+      if (insErr.code === '42501' || /row-level security/i.test(insErr.message)) {
+        throw new Error('Supabase RLS denied inserting into fss.trash_entries. Apply the 20261215000000_fss_trash_entries_permissions.sql migration in Supabase.');
+      }
+      throw new Error(`Could not save entry to fss.trash_entries: ${insErr.message}`);
+    }
+    return inserted;
+  },
+
+  async restoreTrashEntryInSupabase(
+    trashId?: string | null,
+    sourceRecordId?: string | null,
+    restoredBy?: string | null
+  ): Promise<boolean> {
+    if (!supabase) throw new Error('Supabase is not configured.');
+    const restoredAt = new Date().toISOString();
+    const restoredByUuid = restoredBy && UUID_PATTERN.test(String(restoredBy)) ? String(restoredBy) : null;
+    const updatePayload = { restored_at: restoredAt, restored_by: restoredByUuid };
+
+    if (trashId && UUID_PATTERN.test(String(trashId))) {
+      const { error } = await supabase
+        .from('trash_entries')
+        .update(updatePayload)
+        .eq('id', String(trashId));
+      if (error) throw new Error(`Could not mark fss.trash_entries row restored: ${error.message}`);
+      return true;
+    }
+
+    if (sourceRecordId) {
+      const { error } = await supabase
+        .from('trash_entries')
+        .update(updatePayload)
+        .eq('source_record_id', String(sourceRecordId))
+        .is('restored_at', null);
+      if (error) throw new Error(`Could not mark fss.trash_entries row restored: ${error.message}`);
+    }
+    return true;
+  },
+
+  async deleteTrashEntryFromSupabase(
+    trashId?: string | null,
+    sourceRecordId?: string | null
+  ): Promise<boolean> {
+    if (!supabase) throw new Error('Supabase is not configured.');
+    if (trashId && UUID_PATTERN.test(String(trashId))) {
+      const { error } = await supabase
+        .from('trash_entries')
+        .delete()
+        .eq('id', String(trashId));
+      if (error) throw new Error(`Could not delete row from fss.trash_entries: ${error.message}`);
+      return true;
+    }
+    if (sourceRecordId) {
+      const { error } = await supabase
+        .from('trash_entries')
+        .delete()
+        .eq('source_record_id', String(sourceRecordId))
+        .is('restored_at', null);
+      if (error) throw new Error(`Could not delete row from fss.trash_entries: ${error.message}`);
+    }
+    return true;
+  },
+
+  async emptyTrashEntriesInSupabase(): Promise<boolean> {
+    if (!supabase) throw new Error('Supabase is not configured.');
+    const { error } = await supabase
+      .from('trash_entries')
+      .delete()
+      .is('restored_at', null);
+    if (error) throw new Error(`Could not empty fss.trash_entries: ${error.message}`);
+    return true;
+  },
+
   /**
    * Syncs / stores all UI transactions into Supabase fss_table_transactions table
    */

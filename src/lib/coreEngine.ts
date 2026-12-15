@@ -645,15 +645,33 @@ const api = {
     const e = api.get('entries', id);
     const before = JSON.parse(JSON.stringify(e));
     if (api.isLocked(e.date)) throw new Error(monthLabel(ymOf(e.date), true) + ' is locked.');
+    const deletedBy = api.me().id;
+    const deletedByName = api.me().name;
+    const deletedAt = nowISO();
+    let createdTrashRow: any = null;
     if (e.type === 'transfer') {
       const setDeleted = typeof window !== 'undefined' && (window as any).__supabaseSetAccountTransferDeleted;
       if (typeof setDeleted !== 'function') throw new Error('Supabase account transfer service is not ready.');
       const result = await setDeleted(e.supabase_id || e.id, true);
       if (result === false) throw new Error('Could not move the account transfer to Trash in Supabase.');
     } else {
-      const deleteTransaction = typeof window !== 'undefined' && (window as any).__supabaseDeleteTransaction;
-      if (typeof deleteTransaction === 'function') {
-        await deleteTransaction(e.supabase_id || e.id, e);
+      const saveTrashEntry = typeof window !== 'undefined' && (window as any).__supabaseSaveTrashEntry;
+      if (typeof saveTrashEntry === 'function') {
+        createdTrashRow = await saveTrashEntry(
+          { ...e, deleted: true, deletedBy, deletedByName, deletedAt },
+          { deletedBy, deletedByName }
+        );
+      }
+      try {
+        const deleteTransaction = typeof window !== 'undefined' && (window as any).__supabaseDeleteTransaction;
+        if (typeof deleteTransaction === 'function') {
+          await deleteTransaction(e.supabase_id || e.id, e);
+        }
+      } catch (deleteTxErr) {
+        if (createdTrashRow?.id && typeof (window as any).__supabasePurgeTrashEntry === 'function') {
+          await (window as any).__supabasePurgeTrashEntry(createdTrashRow.id).catch(() => {});
+        }
+        throw deleteTxErr;
       }
 
       const formDeletes = [
@@ -673,6 +691,9 @@ const api = {
           await removeFormRecord(recordId);
         }
       } catch (formDeleteError) {
+        if (createdTrashRow?.id && typeof (window as any).__supabasePurgeTrashEntry === 'function') {
+          await (window as any).__supabasePurgeTrashEntry(createdTrashRow.id).catch(() => {});
+        }
         try {
           const restoreTransaction = typeof window !== 'undefined' && (window as any).__supabaseSaveTransaction;
           if (
@@ -699,7 +720,12 @@ const api = {
     if (typeof window !== 'undefined') {
       (window as any).__excludeLedgerTransactionFromSummary?.(e.supabase_id || e.id);
     }
-    Object.assign(e, { deleted: true, deletedBy: api.me().id, deletedAt: nowISO() });
+    Object.assign(e, {
+      deleted: true,
+      deletedBy,
+      deletedAt,
+      ...(createdTrashRow?.id ? { supabase_trash_id: createdTrashRow.id } : {})
+    });
     await api.log('delete', 'entries', id, describe('entries', e), null, { before, after: JSON.parse(JSON.stringify(e)) });
     Store.persist();
     await syncPIOutstandingToSupabase([e.piId]);
@@ -729,11 +755,16 @@ const api = {
       );
       if (!restored?.id) throw new Error('Could not restore the transaction in Supabase.');
       e.supabase_id = restored.id;
+      const restoreTrashEntry = (window as any).__supabaseRestoreTrashEntry;
+      if (typeof restoreTrashEntry === 'function') {
+        await restoreTrashEntry(e.supabase_trash_id || null, e.supabase_id || e.id, api.me().id);
+      }
     }
     if (typeof window !== 'undefined') {
       (window as any).__includeLedgerTransactionInSummary?.(e.supabase_id || e.id);
     }
     Object.assign(e, { deleted: false, deletedBy: null, deletedAt: null });
+    delete e.supabase_trash_id;
     await api.log('restore', 'entries', id, describe('entries', e), null, { before, after: JSON.parse(JSON.stringify(e)) });
     Store.persist();
     syncDisplayedAccountBalances();
@@ -794,6 +825,10 @@ const api = {
       await deleteTransaction(e.supabase_id || e.id, e, {
         skipRefresh: options.skipRefresh
       });
+    }
+    const purgeTrashEntry = typeof window !== 'undefined' && (window as any).__supabasePurgeTrashEntry;
+    if (typeof purgeTrashEntry === 'function') {
+      await purgeTrashEntry(e.supabase_trash_id || null, e.supabase_id || e.id);
     }
     if (typeof window !== 'undefined') {
       (window as any).__excludeLedgerTransactionFromSummary?.(e.supabase_id || e.id);
@@ -7358,6 +7393,7 @@ const ACT = {
     let localEntry: any = null;
     let wasStored = false;
     let previousDeletedState: any = null;
+    const previousLedgerRecords = [...(ledgerRecords || [])];
     const transactionIds = [id, String(transaction.supabase_id || ''), String(transaction.id || '')]
       .filter(Boolean);
     try {
@@ -7390,11 +7426,8 @@ const ACT = {
 
       const cancel = typeof window !== 'undefined' && (window as any).__supabaseCancelTransaction;
       if (typeof cancel === 'function') {
-        try {
-          await cancel(localEntry.supabase_id || localEntry.id, localEntry);
-        } catch (supabaseError) {
-          console.warn('Could not cancel transaction in Supabase (kept deleted locally):', supabaseError);
-        }
+        await cancel(localEntry.supabase_id || localEntry.id, localEntry);
+        Store.persist();
       }
       toast('Moved to Trash');
       void Promise.resolve((window as any).__refreshSupabaseAuditLogs?.()).catch(error =>
@@ -7402,6 +7435,7 @@ const ACT = {
       );
     } catch (error) {
       toast(error instanceof Error ? error.message : 'Could not move the transaction to Trash.', 'error');
+      ledgerRecords = previousLedgerRecords;
       if (localEntry) {
         Object.assign(localEntry, previousDeletedState || { deleted: false, deletedBy: null, deletedAt: null });
         if (!wasStored) {
@@ -7503,6 +7537,13 @@ const ACT = {
     Store.data.entries = Store.data.entries.filter(entry => !entry.deleted);
     ledgerRecords = (ledgerRecords || []).filter(r => !r.deleted && !String(r.status || '').toLowerCase().includes('cancel'));
     Store.persist();
+    if (typeof window !== 'undefined' && typeof (window as any).__supabaseEmptyTrashEntries === 'function') {
+      try {
+        await (window as any).__supabaseEmptyTrashEntries();
+      } catch (err) {
+        console.warn('Could not empty fss.trash_entries in Supabase:', err);
+      }
+    }
     try {
       await (window as any).__supabaseRefreshAfterTransactionPurge?.();
     } catch (err) {

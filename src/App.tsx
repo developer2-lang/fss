@@ -1221,6 +1221,126 @@ export function convertFssTransactionToLocal(
   };
 }
 
+export function convertTrashEntryToLocal(
+  tr: any,
+  parties: any[] = [],
+  projects: any[] = [],
+  departments: any[] = [],
+  categories: any[] = [],
+  accounts: any[] = []
+) {
+  const orig = tr?.original_data && typeof tr.original_data === 'object' ? tr.original_data : {};
+  const rawType = String(orig.type || tr?.entry_type || '').toLowerCase();
+  const type: 'inflow' | 'outflow' | 'transfer' = rawType.includes('transfer')
+    ? 'transfer'
+    : rawType.includes('inflow')
+      ? 'inflow'
+      : 'outflow';
+
+  const catDesc = String(tr?.category_description || '').trim();
+  const catDescParts = catDesc ? catDesc.split(' · ') : [];
+
+  let categoryId = orig.categoryId || '';
+  let categoryName = orig.categoryName || orig.category || (type !== 'transfer' ? (catDescParts[0] || '') : '');
+  if (!categoryId && categoryName) {
+    const cMatch = (categories || []).find((c: any) =>
+      String(c.id) === String(categoryName) ||
+      (c.name && c.name.trim().toLowerCase() === String(categoryName).trim().toLowerCase())
+    );
+    if (cMatch) {
+      categoryId = cMatch.id;
+      categoryName = cMatch.name;
+    }
+  }
+
+  let partyId = orig.partyId || '';
+  const partyName = orig.partyName || orig.party_name || tr?.party || '';
+  if (!partyId && partyName && type !== 'transfer') {
+    const pMatch = (parties || []).find((p: any) => p.name && p.name.trim().toLowerCase() === String(partyName).trim().toLowerCase());
+    if (pMatch) partyId = pMatch.id;
+  }
+  let partyKind = orig.partyKind || (type === 'inflow' ? 'client' : 'vendor');
+  if (partyId) {
+    const pMatch = (parties || []).find((p: any) => p.id === partyId);
+    if (pMatch) partyKind = pMatch.kind;
+  }
+
+  let departmentId = orig.departmentId || '';
+  if (!departmentId && orig.departmentName) {
+    const dMatch = (departments || []).find((d: any) => d.name && d.name.trim().toLowerCase() === String(orig.departmentName).trim().toLowerCase());
+    if (dMatch) departmentId = dMatch.id;
+  }
+
+  let projectId = orig.projectId || '';
+  if (!projectId && (orig.projectCode || orig.projectName)) {
+    const prMatch = (projects || []).find((pr: any) =>
+      (orig.projectCode && pr.code && pr.code.trim().toLowerCase() === String(orig.projectCode).trim().toLowerCase()) ||
+      (orig.projectName && pr.name && pr.name.trim().toLowerCase() === String(orig.projectName).trim().toLowerCase())
+    );
+    if (prMatch) projectId = prMatch.id;
+  }
+
+  let accountId = orig.accountId || '';
+  const fromAccName = orig.transferFromAccountName || orig.accountName || '';
+  if (!accountId && fromAccName) {
+    const aMatch = (accounts || []).find((a: any) => a.name && a.name.trim().toLowerCase() === String(fromAccName).trim().toLowerCase());
+    if (aMatch) accountId = aMatch.id;
+  }
+
+  let toAccountId = orig.toAccountId || '';
+  if (type === 'transfer' && !toAccountId && orig.transferToAccountName) {
+    const toMatch = (accounts || []).find((a: any) => a.name && a.name.trim().toLowerCase() === String(orig.transferToAccountName).trim().toLowerCase());
+    if (toMatch) toAccountId = toMatch.id;
+  }
+
+  const netCash = Math.abs(Number(orig.amount ?? tr?.net_cash ?? 0) || 0);
+  const sourceRecordId = String(orig.supabase_id || orig.supabase_fss_transaction_id || tr?.source_record_id || '').trim();
+  const localId = orig.id || (sourceRecordId ? `e_${sourceRecordId}` : `trash_${tr.id}`);
+  const fallbackDescription = catDescParts.length > 1 ? catDescParts.slice(1).join(' · ') : '';
+
+  return {
+    ...orig,
+    id: localId,
+    supabase_trash_id: tr.id,
+    supabase_id: orig.supabase_id || sourceRecordId || undefined,
+    supabase_fss_transaction_id: orig.supabase_fss_transaction_id || (type !== 'transfer' && sourceRecordId ? sourceRecordId : undefined),
+    type,
+    date: orig.date || tr?.entry_date || '',
+    categoryId,
+    category: categoryName,
+    categoryName,
+    departmentId,
+    partyKind,
+    partyId: partyId || undefined,
+    partyName: partyName || undefined,
+    projectId: projectId || undefined,
+    description: orig.description != null ? orig.description : fallbackDescription,
+    refNo: orig.refNo || '',
+    taxable: Number(orig.taxable ?? netCash) || 0,
+    gstType: orig.gstType || 'none',
+    gstRate: Number(orig.gstRate) || 0,
+    gstAmount: Number(orig.gstAmount) || 0,
+    itc: Boolean(orig.itc),
+    tdsRate: Number(orig.tdsRate) || 0,
+    tdsAmount: Number(orig.tdsAmount) || 0,
+    amount: netCash,
+    paymentMode: orig.paymentMode || 'NEFT',
+    accountId,
+    accountName: fromAccName || undefined,
+    toAccountId: type === 'transfer' ? toAccountId : undefined,
+    transferFromAccountName: type === 'transfer' ? (orig.transferFromAccountName || fromAccName || undefined) : undefined,
+    transferToAccountName: type === 'transfer' ? (orig.transferToAccountName || undefined) : undefined,
+    notes: orig.notes || '',
+    attachments: Array.isArray(tr?.attachments) ? tr.attachments : (Array.isArray(orig.attachments) ? orig.attachments : []),
+    status: 'Cancelled',
+    deleted: true,
+    deletedAt: tr?.deleted_at || orig.deletedAt || tr?.created_at || new Date().toISOString(),
+    deletedBy: orig.deletedBy || tr?.deleted_by || null,
+    createdAt: orig.createdAt || tr?.created_at || new Date().toISOString(),
+    updatedAt: orig.updatedAt || tr?.deleted_at || tr?.created_at || new Date().toISOString()
+  };
+}
+
 export function deduplicateEntries(entries: any[]): any[] {
   const seenSupabaseIds = new Set<string>();
   const seenSignatures = new Set<string>();
@@ -2030,9 +2150,13 @@ export const App: React.FC = () => {
       .map((entry: any) => ({ ...entry }));
     try {
       setCloudStatus(prev => ({ ...prev, syncing: true, error: null }));
-      const [supabaseTransactions, cancelledTransactions] = await Promise.all([
+      const [supabaseTransactions, cancelledTransactions, trashEntries] = await Promise.all([
         SupabaseService.loadTransactionsFromSupabase(),
-        SupabaseService.loadCancelledTransactionsFromSupabase()
+        SupabaseService.loadCancelledTransactionsFromSupabase(),
+        SupabaseService.loadTrashEntriesFromSupabase().catch((err: any) => {
+          console.warn('Could not load fss.trash_entries from Supabase:', err);
+          return [];
+        })
       ]);
 
       // Keep an account-scoped authoritative copy for balance calculations.
@@ -2087,7 +2211,7 @@ export const App: React.FC = () => {
         // Discard all phantom mock/seed entries and unbacked records so UI matches Supabase 1:1
         const cloudEntries: any[] = [];
 
-        // 1. Active transactions from fss_table_transactions
+        // 1. Active transactions from fss_table_transactions (and transfers from fss_by_account_transfer)
         supabaseTransactions.forEach((st: any) => {
           const entryRecord = convertFssTransactionToLocal(
             st,
@@ -2102,7 +2226,7 @@ export const App: React.FC = () => {
             ...entryRecord,
             supabase_id: st.id,
             id: entryRecord.id || st.id,
-            deleted: false
+            deleted: Boolean(entryRecord.deleted)
           });
         });
 
@@ -2125,6 +2249,43 @@ export const App: React.FC = () => {
             deletedAt: ct.updated_at || new Date().toISOString(),
             deletedBy: ct.deleted_by || null
           });
+        });
+
+        // 3. Persistent Trash entries from fss.trash_entries
+        (trashEntries || []).forEach((tr: any) => {
+          const trashEntry = convertTrashEntryToLocal(
+            tr,
+            Store.data.parties || [],
+            Store.data.projects || [],
+            Store.data.departments || [],
+            Store.data.categories || [],
+            Store.data.accounts || []
+          );
+          const candidateIds = [
+            String(tr.id || ''),
+            String(tr.source_record_id || ''),
+            String(trashEntry.supabase_id || ''),
+            String(trashEntry.id || '')
+          ].filter(Boolean);
+          const existingIdx = cloudEntries.findIndex((existing: any) =>
+            existing.deleted && (
+              candidateIds.includes(String(existing.supabase_trash_id || '')) ||
+              candidateIds.includes(String(existing.supabase_id || '')) ||
+              candidateIds.includes(String(existing.id || ''))
+            )
+          );
+          if (existingIdx >= 0) {
+            cloudEntries[existingIdx] = {
+              ...cloudEntries[existingIdx],
+              ...trashEntry,
+              id: cloudEntries[existingIdx].id || trashEntry.id,
+              supabase_id: cloudEntries[existingIdx].supabase_id || trashEntry.supabase_id,
+              supabase_trash_id: tr.id,
+              deleted: true
+            };
+          } else {
+            cloudEntries.push(trashEntry);
+          }
         });
 
         Store.data.entries = cloudEntries;
@@ -3499,6 +3660,34 @@ export const App: React.FC = () => {
         const before = entry ? { ...entry, deleted: !deleted, status: deleted ? 'Active' : 'Cancelled' } : null;
         const result = await SupabaseService.setAccountTransferDeleted(id, deleted, deletedBy);
         if (result) {
+          if (deleted && entry) {
+            const currentUser = Store.data?.users?.find((u: any) => u.id === deletedBy) || null;
+            const trashSnapshot = {
+              ...entry,
+              deleted: true,
+              deletedAt: entry.deletedAt || new Date().toISOString(),
+              deletedBy: entry.deletedBy || deletedBy
+            };
+            try {
+              const trashRow = await SupabaseService.saveTrashEntryToSupabase(trashSnapshot, {
+                deletedBy,
+                deletedByName: currentUser?.name || null
+              });
+              if (trashRow?.id) {
+                entry.supabase_trash_id = trashRow.id;
+              }
+            } catch (trashErr) {
+              await SupabaseService.setAccountTransferDeleted(id, false, null).catch(() => {});
+              throw trashErr;
+            }
+          } else if (!deleted) {
+            await SupabaseService.restoreTrashEntryInSupabase(
+              entry?.supabase_trash_id || null,
+              String(id),
+              Store.data?.settings?.currentUserId || null
+            );
+            if (entry) delete entry.supabase_trash_id;
+          }
           applyLocalTransferBalance(entry, deleted ? -1 : 1);
           // Keep the local cache in the same state as Supabase immediately.
           // Without this, balance cards could keep counting a deleted transfer
@@ -3627,10 +3816,57 @@ export const App: React.FC = () => {
         return res;
       };
 
+      (window as any).__supabaseSaveTrashEntry = async (
+        entry: any,
+        options: { deletedBy?: string | null; deletedByName?: string | null } = {}
+      ) => {
+        if (!isSupabaseConfigured) throw new Error('Supabase is not configured; entry was not saved to Trash.');
+        return SupabaseService.saveTrashEntryToSupabase(entry, options);
+      };
+      (window as any).__supabaseRestoreTrashEntry = async (
+        trashId?: string | null,
+        sourceRecordId?: string | null,
+        restoredBy?: string | null
+      ) => {
+        if (!isSupabaseConfigured) throw new Error('Supabase is not configured; Trash entry was not restored.');
+        return SupabaseService.restoreTrashEntryInSupabase(trashId, sourceRecordId, restoredBy);
+      };
+      (window as any).__supabasePurgeTrashEntry = async (
+        trashId?: string | null,
+        sourceRecordId?: string | null
+      ) => {
+        if (!isSupabaseConfigured) throw new Error('Supabase is not configured; Trash entry was not permanently deleted.');
+        return SupabaseService.deleteTrashEntryFromSupabase(trashId, sourceRecordId);
+      };
+      (window as any).__supabaseEmptyTrashEntries = async () => {
+        if (!isSupabaseConfigured) throw new Error('Supabase is not configured; Trash was not emptied.');
+        return SupabaseService.emptyTrashEntriesInSupabase();
+      };
+
       (window as any).__supabaseCancelTransaction = async (idOrSupabaseId: string | number, entry?: any) => {
         if (!isSupabaseConfigured) throw new Error('Supabase is not configured; the transaction was not moved to Trash.');
-        const res = await SupabaseService.cancelTransaction(idOrSupabaseId, entry);
-        if (!res) throw new Error('Failed to cancel transaction in Supabase.');
+        const currentUserId = entry?.deletedBy || Store.data?.settings?.currentUserId || null;
+        const currentUser = Store.data?.users?.find((u: any) => u.id === currentUserId) || null;
+        let trashRow: any = null;
+        if (entry) {
+          trashRow = await SupabaseService.saveTrashEntryToSupabase(entry, {
+            deletedBy: currentUserId,
+            deletedByName: currentUser?.name || null
+          });
+        }
+        let res: boolean;
+        try {
+          res = await SupabaseService.cancelTransaction(idOrSupabaseId, entry);
+          if (!res) throw new Error('Failed to cancel transaction in Supabase.');
+        } catch (cancelErr) {
+          if (trashRow?.id) {
+            await SupabaseService.deleteTrashEntryFromSupabase(trashRow.id).catch(() => {});
+          }
+          throw cancelErr;
+        }
+        if (trashRow?.id && entry && typeof entry === 'object') {
+          entry.supabase_trash_id = trashRow.id;
+        }
         const before = entry ? { ...entry, deleted: false, status: 'Active' } : null;
         const after = entry ? { ...entry, deleted: true, status: 'Cancelled' } : null;
         try {
@@ -4678,6 +4914,10 @@ export const App: React.FC = () => {
       delete (window as any).__supabaseDeletePI;
       delete (window as any).__supabaseDeleteAllPIs;
       delete (window as any).__supabaseDeleteAllOrders;
+      delete (window as any).__supabaseSaveTrashEntry;
+      delete (window as any).__supabaseRestoreTrashEntry;
+      delete (window as any).__supabasePurgeTrashEntry;
+      delete (window as any).__supabaseEmptyTrashEntries;
       delete (window as any).__supabaseSaveTransaction;
       delete (window as any).__supabaseCancelTransaction;
       delete (window as any).__supabaseDeleteTransaction;
