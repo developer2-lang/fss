@@ -3015,6 +3015,9 @@ export const SupabaseService = {
 
       if (insertErr) {
         console.error('fss_departments insert error:', insertErr);
+        if (insertErr.code === '23505' && insertErr.message.includes('fss_departments_pkey')) {
+          throw new Error('The Supabase department ID sequence is out of sync. Run migration 20261216000200_repair_fss_department_identity_sequence.sql in the Supabase SQL Editor, then try again.');
+        }
         throw new Error(`Failed to save department: ${insertErr.message}`);
       }
       department = inserted;
