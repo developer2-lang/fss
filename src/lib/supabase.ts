@@ -1197,6 +1197,63 @@ export const SupabaseService = {
   removeAuditLogSubscription(channel: any): void {
     if (supabase && channel) void supabase.removeChannel(channel);
   },
+  async loadHiddenNavigationItems(): Promise<string[]> {
+    if (!supabase) throw new Error('Supabase is not configured; shared navigation settings cannot be loaded.');
+    const { data, error } = await supabase
+      .schema('public')
+      .from('app_settings')
+      .select('data')
+      .eq('id', 'iuova_settings')
+      .maybeSingle();
+    if (error) throw new Error(`Could not load shared navigation settings: ${error.message}`);
+    const hiddenItems = data?.data?.hidden_nav_items;
+    return Array.isArray(hiddenItems)
+      ? [...new Set(hiddenItems.filter((item: any): item is string => typeof item === 'string'))]
+      : [];
+  },
+  async saveHiddenNavigationItems(hiddenItems: string[]): Promise<void> {
+    if (!supabase) throw new Error('Supabase is not configured; shared navigation settings cannot be saved.');
+    const settingsQuery = supabase
+      .schema('public')
+      .from('app_settings')
+      .select('data')
+      .eq('id', 'iuova_settings')
+      .maybeSingle();
+    const { data: current, error: loadError } = await settingsQuery;
+    if (loadError) throw new Error(`Could not read shared navigation settings: ${loadError.message}`);
+    const existingData = current?.data && typeof current.data === 'object' && !Array.isArray(current.data)
+      ? current.data
+      : {};
+    const { error } = await supabase
+      .schema('public')
+      .from('app_settings')
+      .upsert({
+        id: 'iuova_settings',
+        data: { ...existingData, hidden_nav_items: [...new Set(hiddenItems)] },
+        updated_at: new Date().toISOString()
+      }, { onConflict: 'id' });
+    if (error) throw new Error(`Could not save shared navigation settings: ${error.message}`);
+  },
+  subscribeToHiddenNavigationItems(onChange: (items: string[]) => void, onStatus?: (status: string) => void) {
+    if (!supabase) throw new Error('Supabase is not configured; shared navigation updates are unavailable.');
+    return supabase
+      .channel('fss-navigation-preferences')
+      .on('postgres_changes', {
+        event: '*',
+        schema: 'public',
+        table: 'app_settings',
+        filter: 'id=eq.iuova_settings'
+      }, (payload: any) => {
+        const hiddenItems = payload.new?.data?.hidden_nav_items;
+        onChange(Array.isArray(hiddenItems)
+          ? [...new Set(hiddenItems.filter((item: any): item is string => typeof item === 'string'))]
+          : []);
+      })
+      .subscribe(status => onStatus?.(status));
+  },
+  removeHiddenNavigationItemsSubscription(channel: any): void {
+    if (supabase && channel) void supabase.removeChannel(channel);
+  },
   async loadAccountTransferRows(filters: FssTransactionFilters = {}): Promise<any[]> {
     if (!supabase) return [];
     if (filters.type && !String(filters.type).toLowerCase().includes('transfer')) return [];

@@ -2034,26 +2034,18 @@ export const App: React.FC = () => {
     if (!isSupabaseConfigured) return;
     try {
       setCloudStatus(prev => ({ ...prev, syncing: true, error: null }));
-      const localOrders = Store.data?.orders || [];
-      const validOrders = localOrders.filter((o: any) => o.orderNo && !o.deleted);
       const supabaseOrders = await SupabaseService.loadOrdersFromSupabase();
       if (supabaseOrders && Store.data) {
         const existingOrders = Store.data.orders || [];
-        if (supabaseOrders.length > 0) {
-          Store.data.orders = supabaseOrders.map((so: any) =>
-            convertFssOrderToLocal(
-              so,
-              existingOrders,
-              Store.data.parties || [],
-              Store.data.projects || [],
-              Store.data.departments || []
-            )
-          );
-        } else if (validOrders.length > 0) {
-          Store.data.orders = validOrders;
-        } else {
-          Store.data.orders = [];
-        }
+        Store.data.orders = supabaseOrders.map((so: any) =>
+          convertFssOrderToLocal(
+            so,
+            existingOrders,
+            Store.data.parties || [],
+            Store.data.projects || [],
+            Store.data.departments || []
+          )
+        );
         Store.persist();
         render({ keepScroll: true });
       }
@@ -2062,7 +2054,7 @@ export const App: React.FC = () => {
       try {
         await SupabaseService.syncOrderBooksFromUi(
           computeUiOrderBookRows(
-            Store.data?.orders || localOrders,
+            Store.data?.orders || [],
             Store.data?.parties || [],
             Store.data?.departments || []
           )
@@ -2078,12 +2070,15 @@ export const App: React.FC = () => {
         syncing: false,
         orderCount: supabaseOrders.length,
         lastSynced: new Date().toLocaleTimeString(),
-        error: orderBookSyncWarning || (supabaseOrders.length === 0 && validOrders.length > 0
-          ? `Supabase returned no orders; kept ${validOrders.length} locally saved order${validOrders.length === 1 ? '' : 's'}. Check the Supabase project and API access.`
-          : null)
+        error: orderBookSyncWarning
       }));
     } catch (err: any) {
       console.error('Error syncing Supabase orders:', err);
+      if (Store.data) {
+        Store.data.orders = [];
+        Store.persist();
+        render({ keepScroll: true });
+      }
       setCloudStatus(prev => ({
         ...prev,
         syncing: false,
@@ -2812,6 +2807,7 @@ export const App: React.FC = () => {
     let mounted = true;
     let cashflowDebounceTimer: any = null;
     let auditRealtimeChannel: any = null;
+    let navigationPreferencesChannel: any = null;
     (window as any).__reportAccountSummarySyncError = (error: any) => {
       if (!mounted) return;
       setCloudStatus(prev => ({
@@ -2827,6 +2823,64 @@ export const App: React.FC = () => {
       // 1. Boot original application engine
       try {
         await boot();
+        (window as any).__hiddenNavigationItems = [];
+        (window as any).__navigationPreferencesReady = false;
+        (window as any).__saveHiddenNavigationItems = async (items: string[]) => {
+          if (!(window as any).__navigationPreferencesReady) {
+            throw new Error('Shared navigation settings are not available.');
+          }
+          const previous = (window as any).__hiddenNavigationItems || [];
+          const next = [...new Set(items.filter(item => typeof item === 'string'))];
+          (window as any).__hiddenNavigationItems = next;
+          render({ keepScroll: true });
+          try {
+            await SupabaseService.saveHiddenNavigationItems(next);
+          } catch (error) {
+            (window as any).__hiddenNavigationItems = previous;
+            render({ keepScroll: true });
+            throw error;
+          }
+        };
+        if (isSupabaseConfigured) {
+          try {
+            (window as any).__hiddenNavigationItems = await SupabaseService.loadHiddenNavigationItems();
+            (window as any).__navigationPreferencesReady = true;
+          } catch (error) {
+            console.error('Could not load shared navigation settings:', error);
+            setCloudStatus(prev => ({
+              ...prev,
+              error: error instanceof Error ? error.message : String(error)
+            }));
+          }
+          if ((window as any).__navigationPreferencesReady) {
+            try {
+              navigationPreferencesChannel = SupabaseService.subscribeToHiddenNavigationItems(
+                (items: string[]) => {
+                  (window as any).__hiddenNavigationItems = items;
+                  render({ keepScroll: true });
+                },
+                (status: string) => {
+                  if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+                    setCloudStatus(prev => ({
+                      ...prev,
+                      error: 'Live sidebar updates are unavailable; changes will apply after reloading other browsers.'
+                    }));
+                  }
+                }
+              );
+            } catch (error) {
+              console.error('Could not subscribe to shared navigation updates:', error);
+              setCloudStatus(prev => ({
+                ...prev,
+                error: error instanceof Error ? error.message : String(error)
+              }));
+            }
+          }
+        }
+        if (isSupabaseConfigured && Store.data) {
+          Store.data.orders = [];
+          Store.persist();
+        }
         (window as any).Store = Store;
         (window as any).api = api;
         render({ keepScroll: true });
@@ -4852,7 +4906,11 @@ export const App: React.FC = () => {
     return () => {
       mounted = false;
       SupabaseService.removeAuditLogSubscription(auditRealtimeChannel);
+      SupabaseService.removeHiddenNavigationItemsSubscription(navigationPreferencesChannel);
       if (cashflowDebounceTimer) clearTimeout(cashflowDebounceTimer);
+      delete (window as any).__hiddenNavigationItems;
+      delete (window as any).__navigationPreferencesReady;
+      delete (window as any).__saveHiddenNavigationItems;
       delete (window as any).__writeSupabaseAuditLog;
       delete (window as any).__refreshSupabaseAuditLogs;
       delete (window as any).__supabaseDeleteAuditLog;
