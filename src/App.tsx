@@ -959,6 +959,26 @@ export function convertFssPIToLocal(
 }
 
 // Convert Supabase fss_table_transactions rows into CRM entry format
+function normalizeStoredAttachments(value: any): any[] {
+  let attachments = value;
+  if (typeof attachments === 'string') {
+    try {
+      attachments = JSON.parse(attachments);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(attachments)) return [];
+  return attachments.map((attachment: any, index: number) => ({
+    id: String(attachment.id || attachment.storagePath || attachment.storage_path || attachment.path || `attachment_${index}`),
+    name: attachment.name || attachment.file_name || 'Attachment',
+    storagePath: attachment.storagePath || attachment.storage_path || attachment.path || '',
+    url: attachment.url || '',
+    type: attachment.type || attachment.content_type || '',
+    size: Number(attachment.size ?? attachment.file_size_bytes) || 0
+  })).filter((attachment: any) => attachment.storagePath || attachment.url);
+}
+
 export function convertFssTransactionToLocal(
   tx: any,
   existingEntries: any[] = [],
@@ -974,14 +994,14 @@ export function convertFssTransactionToLocal(
     if (e.supabase_id && e.supabase_id === tx.id) return true;
     if (e.id === tx.id || e.id === `e_${tx.id}`) return true;
     const ref = tx.reference_number || tx.reference_no;
+    if (ref && e.refNo && normMatchStr(e.refNo) === normMatchStr(ref)) return true;
     const dateMatch = e.date === (tx.transaction_date || tx.date);
     const typeMatch = String(e.type || '').toLowerCase() === String(tx.transaction_type || tx.type || '').toLowerCase();
     const amtMatch = Math.abs((Number(e.taxable) || Number(e.amount) || 0) - (Number(tx.taxable_amount ?? tx.taxable) || Number(tx.net_cash ?? tx.amount) || 0)) < 1;
-    const refMatch = Boolean(ref && e.refNo && normMatchStr(e.refNo) === normMatchStr(ref));
     const eDesc = normMatchStr(e.description);
     const txDesc = normMatchStr(tx.description);
     const descMatch = Boolean(eDesc && txDesc && (eDesc === txDesc || eDesc.includes(txDesc) || txDesc.includes(eDesc)));
-    return dateMatch && typeMatch && amtMatch && (refMatch || descMatch);
+    return dateMatch && typeMatch && amtMatch && descMatch;
   });
   const localId = match ? match.id : (tx.id ? `e_${tx.id}` : `e_${Date.now()}`);
 
@@ -1179,6 +1199,7 @@ export function convertFssTransactionToLocal(
   const taxPeriod = taxPeriodMatch
     ? `${taxPeriodMatch[2]}-${String(['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'].indexOf(taxPeriodMatch[1].toLowerCase()) + 1).padStart(2, '0')}`
     : undefined;
+  const attachments = normalizeStoredAttachments(tx.attachments);
 
   return {
     id: localId,
@@ -1214,6 +1235,7 @@ export function convertFssTransactionToLocal(
     notes: tx.notes || '',
     status: tx.status || 'Active',
     deleted: String(tx.status || '').toLowerCase().includes('cancel'),
+    attachments: attachments.length ? attachments : (match?.attachments || []),
     deletedAt: tx.transfer_deleted_at || (String(tx.status || '').toLowerCase().includes('cancel') ? tx.updated_at : null),
     deletedBy: tx.transfer_deleted_by || null,
     createdAt: tx.created_at || new Date().toISOString(),
@@ -2202,39 +2224,62 @@ export const App: React.FC = () => {
         const cancelledIds = new Set((cancelledTransactions || []).map((transaction: any) => String(transaction.id)));
         Store.data.supabaseTransactionIds = [...activeIds];
 
-        // Authoritative cloud sync: Keep strictly and only transactions from Supabase fss.fss_table_transactions
-        // Discard all phantom mock/seed entries and unbacked records so UI matches Supabase 1:1
-        const cloudEntries: any[] = [];
-        const claimedLocalEntryIds = new Set<string>();
-        const convertCloudTransaction = (transaction: any) => {
-          const availableEntries = (Store.data.entries || []).filter((entry: any) => !claimedLocalEntryIds.has(String(entry.id)));
-          const converted = convertFssTransactionToLocal(
+        const convertedTransactions = supabaseTransactions.map((transaction: any) => ({
+          transaction,
+          entryRecord: convertFssTransactionToLocal(
             transaction,
-            availableEntries,
+            Store.data.entries,
             Store.data.parties || [],
             Store.data.projects || [],
             Store.data.departments || [],
             Store.data.categories || [],
             Store.data.accounts || []
+          )
+        }));
+        const payVendorEntriesByKey = new Map<string, any>();
+        try {
+          const payVendorEntries = await SupabaseService.loadPayVendorEntriesByIdempotencyKeys(
+            convertedTransactions
+              .filter(({ entryRecord }: any) => entryRecord.partyKind === 'vendor')
+              .map(({ entryRecord }: any) => String(entryRecord.id))
           );
-          claimedLocalEntryIds.add(String(converted.id));
-          return converted;
-        };
+          payVendorEntries.forEach(({ key, row }: any) => payVendorEntriesByKey.set(String(key), row));
+        } catch (error) {
+          payVendorAttachmentLoadError = error instanceof Error ? error.message : String(error);
+          console.warn('Could not load Pay a Vendor attachments from Supabase:', error);
+        }
+
+        // Authoritative cloud sync: Keep strictly and only transactions from Supabase fss.fss_table_transactions
+        // Discard all phantom mock/seed entries and unbacked records so UI matches Supabase 1:1
+        const cloudEntries: any[] = [];
 
         // 1. Active transactions from fss_table_transactions (and transfers from fss_by_account_transfer)
-        supabaseTransactions.forEach((st: any) => {
-          const entryRecord = convertCloudTransaction(st);
+        convertedTransactions.forEach(({ transaction, entryRecord }: any) => {
+          const payVendorEntry = payVendorEntriesByKey.get(String(entryRecord.id));
+          const payVendorAttachments = normalizeStoredAttachments(payVendorEntry?.attachments);
           cloudEntries.push({
             ...entryRecord,
-            supabase_id: st.id,
-            id: entryRecord.id || st.id,
+            ...(payVendorEntry ? {
+              supabase_pay_vendor_id: String(payVendorEntry.id),
+              attachments: payVendorAttachments
+            } : {}),
+            supabase_id: transaction.id,
+            id: entryRecord.id || transaction.id,
             deleted: Boolean(entryRecord.deleted)
           });
         });
 
         // 2. Cancelled transactions from fss_table_transactions for Trash
         (cancelledTransactions || []).forEach((ct: any) => {
-          const deletedEntry = convertCloudTransaction(ct);
+          const deletedEntry = convertFssTransactionToLocal(
+            ct,
+            Store.data.entries,
+            Store.data.parties || [],
+            Store.data.projects || [],
+            Store.data.departments || [],
+            Store.data.categories || [],
+            Store.data.accounts || []
+          );
           cloudEntries.push({
             ...deletedEntry,
             supabase_id: ct.id,
@@ -2807,24 +2852,6 @@ export const App: React.FC = () => {
     let cashflowDebounceTimer: any = null;
     let auditRealtimeChannel: any = null;
     let navigationPreferencesChannel: any = null;
-    const localNavigationPreferencesMessage = 'Hidden pages are saved only in this browser. Apply supabase/migrations/20261216000000_shared_navigation_preferences.sql in Supabase to sync them across devices.';
-    const navigationPreferencesStorageKey = 'iuova-hidden-navigation-items';
-    const readLocalHiddenNavigationItems = () => {
-      try {
-        const saved = JSON.parse(window.localStorage.getItem(navigationPreferencesStorageKey) || '[]');
-        return Array.isArray(saved) ? [...new Set(saved.filter((item: any): item is string => typeof item === 'string'))] : [];
-      } catch (error) {
-        console.warn('Could not read local sidebar preferences:', error);
-        return [];
-      }
-    };
-    const writeLocalHiddenNavigationItems = (items: string[]) => {
-      try {
-        window.localStorage.setItem(navigationPreferencesStorageKey, JSON.stringify(items));
-      } catch (error) {
-        throw new Error(`Could not save hidden pages in this browser: ${error instanceof Error ? error.message : String(error)}`);
-      }
-    };
     (window as any).__reportAccountSummarySyncError = (error: any) => {
       if (!mounted) return;
       setCloudStatus(prev => ({
@@ -2840,71 +2867,43 @@ export const App: React.FC = () => {
       // 1. Boot original application engine
       try {
         await boot();
-        (window as any).__hiddenNavigationItems = readLocalHiddenNavigationItems();
-        (window as any).__navigationPreferencesReady = true;
-        (window as any).__navigationPreferencesShared = false;
-        (window as any).__navigationPreferencesVersion = 0;
+        (window as any).__hiddenNavigationItems = [];
+        (window as any).__navigationPreferencesReady = false;
+        (window as any).__navigationPreferencesError = '';
         (window as any).__saveHiddenNavigationItems = async (items: string[]) => {
-          const next = [...new Set(items.filter(item => typeof item === 'string'))];
-          writeLocalHiddenNavigationItems(next);
-          (window as any).__hiddenNavigationItems = next;
-          (window as any).__navigationPreferencesVersion += 1;
-          render({ keepScroll: true });
-          if (!(window as any).__navigationPreferencesShared) {
-            setCloudStatus(prev => ({ ...prev, error: localNavigationPreferencesMessage }));
-            return;
+          if (!(window as any).__navigationPreferencesReady) {
+            throw new Error('Shared navigation settings are not available.');
           }
+          const previous = (window as any).__hiddenNavigationItems || [];
+          const next = [...new Set(items.filter(item => typeof item === 'string'))];
+          (window as any).__hiddenNavigationItems = next;
+          render({ keepScroll: true });
           try {
             await SupabaseService.saveHiddenNavigationItems(next);
-            setCloudStatus(prev => prev.error?.startsWith('Hidden pages are saved only in this browser.')
-              ? { ...prev, error: null }
-              : prev);
           } catch (error) {
-            (window as any).__navigationPreferencesShared = false;
-            console.error('Could not sync hidden pages to Supabase:', error);
-            setCloudStatus(prev => ({
-              ...prev,
-              error: `Hidden pages are saved only in this browser. Supabase sync failed: ${error instanceof Error ? error.message : String(error)}`
-            }));
+            (window as any).__hiddenNavigationItems = previous;
+            render({ keepScroll: true });
+            throw error;
           }
         };
         if (isSupabaseConfigured) {
-          const versionAtLoadStart = (window as any).__navigationPreferencesVersion;
           try {
-            const sharedItems = await SupabaseService.loadHiddenNavigationItems();
-            (window as any).__navigationPreferencesShared = true;
-            if (versionAtLoadStart === (window as any).__navigationPreferencesVersion) {
-              const localItems = readLocalHiddenNavigationItems();
-              const useLocalItems = sharedItems.length === 0 && localItems.length > 0;
-              const items = useLocalItems ? localItems : sharedItems;
-              (window as any).__hiddenNavigationItems = items;
-              writeLocalHiddenNavigationItems(items);
-              if (useLocalItems) await SupabaseService.saveHiddenNavigationItems(items);
-            } else {
-              await SupabaseService.saveHiddenNavigationItems((window as any).__hiddenNavigationItems || []);
-            }
-            setCloudStatus(prev => prev.error?.startsWith('Hidden pages are saved only in this browser.')
-              ? { ...prev, error: null }
-              : prev);
-            render({ keepScroll: true });
+            (window as any).__hiddenNavigationItems = await SupabaseService.loadHiddenNavigationItems();
+            (window as any).__navigationPreferencesReady = true;
+            (window as any).__navigationPreferencesError = '';
           } catch (error) {
-            (window as any).__navigationPreferencesShared = false;
-            console.warn('Shared sidebar settings unavailable; using this browser’s saved preferences:', error);
+            console.error('Could not load shared navigation settings:', error);
+            (window as any).__navigationPreferencesError = error instanceof Error ? error.message : String(error);
             setCloudStatus(prev => ({
               ...prev,
-              error: `${localNavigationPreferencesMessage} Supabase settings could not be loaded: ${error instanceof Error ? error.message : String(error)}`
+              error: error instanceof Error ? error.message : String(error)
             }));
           }
-          if ((window as any).__navigationPreferencesShared) {
+          if ((window as any).__navigationPreferencesReady) {
             try {
               navigationPreferencesChannel = SupabaseService.subscribeToHiddenNavigationItems(
                 (items: string[]) => {
                   (window as any).__hiddenNavigationItems = items;
-                  try {
-                    writeLocalHiddenNavigationItems(items);
-                  } catch (error) {
-                    console.error('Could not cache shared sidebar preferences in this browser:', error);
-                  }
                   render({ keepScroll: true });
                 },
                 (status: string) => {
@@ -2924,6 +2923,8 @@ export const App: React.FC = () => {
               }));
             }
           }
+        } else {
+          (window as any).__navigationPreferencesError = 'Supabase is not configured; shared sidebar settings are unavailable.';
         }
         if (isSupabaseConfigured && Store.data) {
           Store.data.orders = [];
@@ -3087,6 +3088,7 @@ export const App: React.FC = () => {
       (window as any).__supabaseDeletePayVendorAttachments = (paths: string[]) => SupabaseService.deletePayVendorAttachments(paths);
       (window as any).__supabaseUploadFormAttachments = (bucket: any, files: File[]) => SupabaseService.uploadFormAttachments(bucket, files);
       (window as any).__supabaseDeleteFormAttachments = (bucket: any, paths: string[]) => SupabaseService.deleteFormAttachments(bucket, paths);
+      (window as any).__supabaseGetFormAttachmentPublicUrl = (bucket: any, path: string) => SupabaseService.getFormAttachmentPublicUrl(bucket, path);
       (window as any).__supabaseUploadSalesAttachments = (bucket: any, files: File[]) => isSupabaseConfigured
         ? SupabaseService.uploadFormAttachments(bucket, files)
         : null;
@@ -3832,21 +3834,13 @@ export const App: React.FC = () => {
         }
         let res = null;
         try {
-          const entryToSave = auditAction === 'create'
-            ? entryData
-            : {
-              ...entryData,
-              supabase_id: entryData.supabase_id || auditBefore?.supabase_id || '',
-              supabase_fss_transaction_id: entryData.supabase_fss_transaction_id || auditBefore?.supabase_fss_transaction_id || ''
-            };
           res = await SupabaseService.saveTransaction(
-            entryToSave,
+            entryData,
             Store.data?.parties || [],
             Store.data?.projects || [],
             Store.data?.departments || [],
             Store.data?.categories || [],
-            Store.data?.accounts || [],
-            auditAction === 'create' ? 'create' : auditAction ? 'update' : undefined
+            Store.data?.accounts || []
           );
           if (res) {
             const action = auditAction || (entryData.supabase_id || entryData.supabase_fss_transaction_id ? 'update' : 'create');
@@ -4966,8 +4960,7 @@ export const App: React.FC = () => {
       if (cashflowDebounceTimer) clearTimeout(cashflowDebounceTimer);
       delete (window as any).__hiddenNavigationItems;
       delete (window as any).__navigationPreferencesReady;
-      delete (window as any).__navigationPreferencesShared;
-      delete (window as any).__navigationPreferencesVersion;
+      delete (window as any).__navigationPreferencesError;
       delete (window as any).__saveHiddenNavigationItems;
       delete (window as any).__writeSupabaseAuditLog;
       delete (window as any).__refreshSupabaseAuditLogs;
@@ -4990,6 +4983,7 @@ export const App: React.FC = () => {
       delete (window as any).__supabaseDeletePayVendorAttachments;
       delete (window as any).__supabaseUploadFormAttachments;
       delete (window as any).__supabaseDeleteFormAttachments;
+      delete (window as any).__supabaseGetFormAttachmentPublicUrl;
       delete (window as any).__supabaseUploadSalesAttachments;
       delete (window as any).__supabaseDeleteSalesAttachments;
       delete (window as any).__supabaseSavePayEmployeeEntry;
@@ -5317,9 +5311,6 @@ export const App: React.FC = () => {
           }}
           onSave={async (id: string | null, input: FssTransactionInput) => {
             let savedRow: any = null;
-            if (fssTransactionToEdit && !id) {
-              throw new Error('Cannot update this transaction because its Supabase ID is missing. Refresh and try again.');
-            }
             if (id) {
               savedRow = await SupabaseService.updateFssTransaction(id, input);
             } else {

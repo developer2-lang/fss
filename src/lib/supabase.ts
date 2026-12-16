@@ -1508,8 +1508,18 @@ export const SupabaseService = {
       .select('*')
       .maybeSingle();
     if (updateError) throw new Error(`Could not update fss_table_transactions: ${updateError.message}`);
-    if (!updated) throw new Error('The transaction was not found in Supabase, so no new transaction was created. Refresh and try again.');
-    const savedData = updated;
+
+    let savedData = updated;
+    if (!savedData) {
+      const idIsUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
+      const { data, error } = await supabase
+        .from('fss_table_transactions')
+        .insert({ ...(idIsUuid ? { id } : {}), ...canonicalPayload })
+        .select('*')
+        .single();
+      if (error) throw new Error(`Could not save edited transaction to fss_table_transactions: ${error.message}`);
+      savedData = data;
+    }
 
     if (await isFssTransactionsAvailable()) {
       try {
@@ -1569,7 +1579,7 @@ export const SupabaseService = {
   async callPayVendorEdgeFunction(body: Record<string, any>): Promise<any> {
     if (!isSupabaseConfigured) throw new Error('Supabase is not configured. Check the VITE_SUPABASE_URL and anon key.');
     const op = String(body?.operation || '').toLowerCase();
-    if (!['select', 'insert', 'update', 'delete', 'create_form_attachment_upload', 'delete_form_attachment'].includes(op)) {
+    if (!['select', 'select_by_keys', 'insert', 'update', 'delete', 'create_form_attachment_upload', 'delete_form_attachment'].includes(op)) {
       throw new Error(`Unsupported Supabase form operation: "${body?.operation}".`);
     }
     let response: Response;
@@ -1608,6 +1618,18 @@ export const SupabaseService = {
   async loadPayVendorEntries(id?: string): Promise<any[]> {
     const data = await this.callPayVendorEdgeFunction({ operation: 'select', id });
     return Array.isArray(data) ? data : data ? [data] : [];
+  },
+  async loadPayVendorEntriesByIdempotencyKeys(keys: string[]): Promise<Array<{ key: string; row: any }>> {
+    const uniqueKeys = [...new Set((keys || []).filter(key => typeof key === 'string' && key.length > 0))];
+    const matches: Array<{ key: string; row: any }> = [];
+    for (let start = 0; start < uniqueKeys.length; start += 100) {
+      const data = await this.callPayVendorEdgeFunction({
+        operation: 'select_by_keys',
+        idempotency_keys: uniqueKeys.slice(start, start + 100)
+      });
+      if (Array.isArray(data)) matches.push(...data);
+    }
+    return matches;
   },
   async updatePayVendorEntry(id: string, payload: Record<string, any>): Promise<any> {
     return this.callPayVendorEdgeFunction({ operation: 'update', id, data: payload });
@@ -3015,9 +3037,6 @@ export const SupabaseService = {
 
       if (insertErr) {
         console.error('fss_departments insert error:', insertErr);
-        if (insertErr.code === '23505' && insertErr.message.includes('fss_departments_pkey')) {
-          throw new Error('The Supabase department ID sequence is out of sync. Run migration 20261216000200_repair_fss_department_identity_sequence.sql in the Supabase SQL Editor, then try again.');
-        }
         throw new Error(`Failed to save department: ${insertErr.message}`);
       }
       department = inserted;
@@ -4873,24 +4892,23 @@ export const SupabaseService = {
     projects: any[] = [],
     departments: any[] = [],
     categories: any[] = [],
-    accounts: any[] = [],
-    operation?: 'create' | 'update'
+    accounts: any[] = []
   ): Promise<any> {
     if (!supabase) throw new Error('Supabase is not configured; the transaction could not be saved online.');
     if (entry?.type === 'transfer') {
       return this.saveAccountTransfer(entry, entry.supabase_id || null, accounts);
     }
     try {
-      const payload: Record<string, any> = this.formatTransactionPayload(entry, parties, projects, departments, categories, accounts);
-      const saveOperation = operation || (entry?.supabase_id || entry?.supabase_fss_transaction_id ? 'update' : 'create');
-      const targetId = saveOperation === 'update' ? String(
+      const payload = this.formatTransactionPayload(entry, parties, projects, departments, categories, accounts);
+      const targetId = String(
         entry.supabase_id ||
         entry.supabase_fss_transaction_id ||
         (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(entry.id)) ? entry.id : '')
-      ) : '';
-      if (saveOperation === 'update' && !targetId) {
-        throw new Error('Cannot update this transaction because its Supabase ID is missing. Refresh the transaction and try again.');
-      }
+      );
+      const transactionId = targetId || (typeof crypto !== 'undefined' && crypto.randomUUID
+        ? crypto.randomUUID()
+        : '');
+      if (transactionId) payload.id = transactionId;
 
       let savedRecord: any = null;
       if (targetId) {
@@ -4901,11 +4919,10 @@ export const SupabaseService = {
           .select('*')
           .maybeSingle();
         if (error) throw new Error(`Could not update fss_table_transactions: ${error.message}`);
-        if (!data) throw new Error('The transaction was not found in Supabase, so no new transaction was created. Refresh and try again.');
         savedRecord = data;
-      } else {
-        const transactionId = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : '';
-        if (transactionId) payload.id = transactionId;
+      }
+
+      if (!savedRecord) {
         const { data, error } = await supabase
           .from('fss_table_transactions')
           .insert(payload)

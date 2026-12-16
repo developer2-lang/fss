@@ -96,7 +96,7 @@ Deno.serve(async request => {
 
   const operation = body.operation;
   const id = typeof body.id === 'string' ? body.id : '';
-  if (!['select', 'insert', 'update', 'delete', 'create_form_attachment_upload', 'delete_form_attachment'].includes(String(operation))) {
+  if (!['select', 'select_by_keys', 'insert', 'update', 'delete', 'create_form_attachment_upload', 'delete_form_attachment'].includes(String(operation))) {
     return json(400, { error: 'Unsupported Pay a Vendor operation.' });
   }
   if (['update', 'delete'].includes(String(operation)) && !UUID_RE.test(id)) {
@@ -164,6 +164,24 @@ Deno.serve(async request => {
       const { data, error } = await query.order('payment_date', { ascending: false }).limit(id ? 1 : 500);
       if (error) throw error;
       return json(200, { data: id ? (data?.[0] || null) : (data || []) });
+    }
+
+    if (operation === 'select_by_keys') {
+      const keys = Array.isArray(body.idempotency_keys)
+        ? [...new Set(body.idempotency_keys.filter((key): key is string => typeof key === 'string' && key.length > 0 && key.length <= 128))]
+        : [];
+      if (keys.length > 500) return json(400, { error: 'At most 500 Pay a Vendor keys can be loaded at once.' });
+      if (!keys.length) return json(200, { data: [] });
+      const ids = await Promise.all(keys.map(key => deterministicRowId(ownerId, key)));
+      const { data, error } = await scopeOwner(database.from(TABLE).select('*')).in('id', ids);
+      if (error) throw error;
+      const rowsById = new Map((data || []).map((row: any) => [String(row.id), row]));
+      return json(200, {
+        data: keys.flatMap((key, index) => {
+          const row = rowsById.get(ids[index]);
+          return row ? [{ key, row }] : [];
+        })
+      });
     }
 
     if (operation === 'insert') {

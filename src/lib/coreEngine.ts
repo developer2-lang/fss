@@ -1897,7 +1897,7 @@ const S = {
   byAccountCdFilter: '',
   navHiddenOpen: false,
   report: 'parties', reportKind: 'client', projScope: 'all',
-  master: 'client', audit: { userId: '', action: '', entity: '', q: '', page: 0 },
+  master: 'client', masterSearch: '', audit: { userId: '', action: '', entity: '', q: '', page: 0 },
 };
 const PAGES = {};
 /** Sidebar: pinned items, then accordion groups [key, label, icon, items]. */
@@ -1947,9 +1947,8 @@ function navHTML() {
   const c = navCounts(), cur = navGroupOf(S.page);
   const hidden = new Set<string>((window as any).__hiddenNavigationItems || []);
   if (!S.openNavs) {
-    S.openNavs = new Set(['overview', 'sales', 'banking', 'tax', 'admin']);
+    S.openNavs = new Set<string>();
   }
-  if (cur) S.openNavs.add(cur);
   const badge = (id, n) => !n ? '' : id === 'trash' ? `<span class="badge muted">${n}</span>` : `<span class="badge${id === 'compliance' ? ' warn' : ''}" title="${id === 'outbox' ? 'Queued or failed' : id === 'compliance' ? 'Overdue' : id === 'recurring' ? 'Due to record' : ''}">${n}</span>`;
   const link = ([id, label, ic], cls = '') => `<a href="#/${id}" draggable="true" data-nav-id="${id}" class="${cls} ${S.page === id ? 'active' : ''}">${icon(ic)}<span>${label}</span>${badge(id, c[id])}</a>`;
   const hiddenItems = [
@@ -1991,11 +1990,12 @@ function mobileTables(root) {
 function renderChrome() {
   const navigation = navHTML();
   $('#nav').innerHTML = navigation.nav;
-  $('#navHidden').innerHTML = navigation.hiddenNav;
+  const navHidden = $('#navHidden');
+  if (navHidden) navHidden.innerHTML = navigation.hiddenNav;
   const me = api.me();
   $('#sideFoot').innerHTML = `<div class="who"><div class="avatar ${me.role === 'accountant' ? 'acct' : ''}">${esc(me.name.slice(0, 2).toUpperCase())}</div><div><div style="color:#fff;font-weight:600">${esc(me.name)}</div><div>${ROLES[me.role]} · <a href="#/settings" style="color:var(--gold)">switch</a></div></div></div>`;
   const isMgr = me.role === 'manager';
-  $('#navHidden').classList.toggle('hide', isMgr);
+  if (navHidden) navHidden.classList.toggle('hide', isMgr);
   if (isMgr) $('#nav').innerHTML = `<div class="nav-group">Manager</div><a href="#/targets" class="nav-pin active">${icon('target')}<span>My scorecard</span></a>`;
   $('#addBtn').classList.toggle('hide', !api.can('entry.create')); $('#fab').classList.toggle('hide', !api.can('entry.create')); $('#bottomNav').classList.toggle('hide', isMgr);
   $('#userSelect').innerHTML = api.users().map(u => `<option value="${u.id}"${u.id === me.id ? ' selected' : ''}>${esc(u.name)} (${ROLES[u.role]})</option>`).join('');
@@ -2631,9 +2631,9 @@ const transfers = rows.filter(e => e.type === 'transfer');
       <td class="num">${e.type === 'transfer' ? '' : money(e.taxable)}</td><td class="num muted">${e.gstAmount ? money(e.gstAmount) : ''}</td><td class="num muted">${e.tdsAmount ? money(e.tdsAmount) : ''}</td>
       <td class="num ${amtClass(e)}" style="font-weight:600">${signedAmt(e)}</td>
       <td class="nowrap"><div>${esc(e.accountName || nameOf('accounts', e.accountId))}</div><div class="cell-sub">${esc(e.paymentMode)}</div></td>
-      <td class="nowrap">${e.attachments && e.attachments.length ? `<span title="${e.attachments.length} attachment(s)" style="display:inline-block;width:15px">${icon('clip')}</span>` : ''}${api.isLocked(e.date) ? `<span title="Month locked" style="display:inline-block;width:15px;margin-left:4px">${icon('lock')}</span>` : ''} <button class="icon-btn xs" title="Delete transaction" data-act="delete-fss-transaction" data-id="${esc(e.id)}">${icon('trash')}</button></td></tr>`).join('')}
+      <td class="nowrap">${e.attachments && e.attachments.length ? `<span title="${e.attachments.length} attachment(s)" style="display:inline-block;width:15px">${icon('clip')}</span>` : ''}${api.isLocked(e.date) ? `<span title="Month locked" style="display:inline-block;width:15px;margin-left:4px">${icon('lock')}</span>` : ''} ${api.can('entry.edit') && !api.isLocked(e.date) ? `<button class="icon-btn xs" title="Edit entry" data-act="edit-fss-transaction" data-id="${esc(e.id)}">${icon('edit')}</button>` : ''}<button class="icon-btn xs" title="Delete transaction" data-act="delete-fss-transaction" data-id="${esc(e.id)}">${icon('trash')}</button></td></tr>`).join('')}
     </tbody></table></div>`;
-  const cards = `<div class="lcards">${slice.map(e => `<div class="lcard"><button class="grow" style="border:0;background:none;text-align:left;color:inherit;padding:0" data-act="open-entry" data-id="${esc(e.id)}"><div class="t">${esc(entryTitle(e))}</div><div class="s">${esc(entryParty(e))}</div><div class="s">${fmtDate(e.date)} · ${esc(e.departmentName || e.paymentMode)}</div></button><div><div class="amt ${amtClass(e)}">${signedAmt(e)}</div><div class="row" style="gap:4px;margin-top:4px"><button class="icon-btn xs" title="Delete transaction" data-act="delete-fss-transaction" data-id="${esc(e.id)}">${icon('trash')}</button></div></div></div>`).join('')}</div>`;
+  const cards = `<div class="lcards">${slice.map(e => `<div class="lcard"><button class="grow" style="border:0;background:none;text-align:left;color:inherit;padding:0" data-act="open-entry" data-id="${esc(e.id)}"><div class="t">${esc(entryTitle(e))}</div><div class="s">${esc(entryParty(e))}</div><div class="s">${fmtDate(e.date)} · ${esc(e.departmentName || e.paymentMode)}</div></button><div><div class="amt ${amtClass(e)}">${signedAmt(e)}</div><div class="row" style="gap:4px;margin-top:4px">${api.can('entry.edit') && !api.isLocked(e.date) ? `<button class="icon-btn xs" title="Edit entry" data-act="edit-fss-transaction" data-id="${esc(e.id)}">${icon('edit')}</button>` : ''}<button class="icon-btn xs" title="Delete transaction" data-act="delete-fss-transaction" data-id="${esc(e.id)}">${icon('trash')}</button></div></div></div>`).join('')}</div>`;
   const pager = `<div class="pager"><span>Showing ${L.page * per + 1}–${Math.min(rows.length, L.page * per + per)} of ${rows.length}</span><span class="spacer"></span>
     <button class="btn btn-sm" data-act="lpage" data-d="-1" ${L.page ? '' : 'disabled'}>Previous</button><span>Page ${L.page + 1} / ${pages}</span><button class="btn btn-sm" data-act="lpage" data-d="1" ${L.page < pages - 1 ? '' : 'disabled'}>Next</button></div>`;
   return strip + loadStatus + table + cards + pager;
@@ -5638,12 +5638,37 @@ async function openEntry(id) {
     if (!a.type.startsWith('image/')) { const box = $(`[data-im="${a.id}"]`); if (box) box.innerHTML = `<div style="text-align:center"><div class="faint" style="width:30px;margin:auto">${icon('file')}</div><div class="muted" style="font-size:11px;margin-top:4px">PDF</div></div>`; continue; }
     const f = await FileStore.get(a.id).catch(() => null); const box = $(`[data-im="${a.id}"]`);
     if (f && f.blob && box) box.innerHTML = `<img alt="" src="${URL.createObjectURL(f.blob)}">`;
+    else {
+      const url = remoteAttachmentUrl(a);
+      if (url && box) box.innerHTML = `<img alt="" src="${esc(url)}">`;
+    }
   }
 }
 function closeDrawer() { $('#drawer')?.remove(); }
+function remoteAttachmentUrl(attachment) {
+  if (attachment?.url) return attachment.url;
+  const path = attachment?.storagePath || attachment?.storage_path || attachment?.path;
+  const getPublicUrl = typeof window !== 'undefined' && (window as any).__supabaseGetFormAttachmentPublicUrl;
+  if (!path || typeof getPublicUrl !== 'function') return '';
+  const pathBucket = String(path).match(/^fss-form-attachments\/([^/]+)\//)?.[1];
+  const bucket = attachment.bucket || pathBucket;
+  return bucket ? getPublicUrl(bucket, path) : '';
+}
 async function viewFile(id) {
   const f = await FileStore.get(id).catch(() => null);
-  if (!f) { toast('File not found in this browser', 'error'); return; }
+  if (!f) {
+    const attachment = Store.data.entries
+      .flatMap((entry: any) => entry.attachments || [])
+      .find((item: any) => String(item.id) === String(id));
+    const url = attachment && remoteAttachmentUrl(attachment);
+    if (!url) { toast('File not found in this browser or Supabase Storage', 'error'); return; }
+    if (!String(attachment.type || '').startsWith('image/')) { window.open(url, '_blank', 'noopener'); return; }
+    const lb = document.createElement('div'); lb.className = 'lightbox';
+    lb.innerHTML = `<img src="${esc(url)}" alt="${esc(attachment.name)}"><div class="row"><a class="btn" href="${esc(url)}" target="_blank" rel="noopener">Open / download</a><button class="btn btn-gold">Close</button></div>`;
+    lb.addEventListener('click', ev => { if (ev.target === lb || ev.target.closest('.btn-gold')) lb.remove(); });
+    document.body.appendChild(lb);
+    return;
+  }
   const url = URL.createObjectURL(f.blob);
   if (!f.type.startsWith('image/')) { window.open(url, '_blank'); return; }
   const lb = document.createElement('div'); lb.className = 'lightbox';
@@ -5818,7 +5843,8 @@ function taxSuggest(sub, ym) {
 }
 
 function openEntryForm({ mode = 'new', entry = null, rec = null, period = null, dueDate = null, preset = {}, amount = null, kind = null, onSaved = null, note = '' } = {}) {
-  if (!api.can(mode.startsWith('template') ? 'recurring.create' : 'entry.create')) { toast('Not allowed for your role', 'error'); return; }
+  const permission = mode === 'edit' ? 'entry.edit' : mode === 'template-edit' ? 'recurring.edit' : mode.startsWith('template') ? 'recurring.create' : 'entry.create';
+  if (!api.can(permission)) { toast('Not allowed for your role', 'error'); return; }
   closeDrawer();
   const firstBank = (api.list('accounts').find(a => a.type === 'bank' && a.active) || api.list('accounts')[0] || {}).id || '';
   const base = { piId: '', type: 'outflow', date: TODAY, categoryId: '', departmentId: '', partyKind: '', partyId: '', projectId: '', description: '', refNo: '', taxable: '', gstType: 'none', gstRate: 0, gstAmount: 0, itc: true, tdsRate: 0, tdsAmount: 0, amount: '', paymentMode: 'NEFT', accountId: firstBank, toAccountId: '', txnRef: '', notes: '', attachments: [] };
@@ -6331,7 +6357,8 @@ async function prepareSupabaseFormAttachments(F, saved) {
     const remote = F.uploadedFormAttachments.get(file);
     attachments.push({
       ...local,
-      ...(remote || {})
+      ...(remote || {}),
+      bucket
     });
   }
   saved.attachments = attachments;
@@ -6392,8 +6419,22 @@ async function saveEntryFromForm(F) {
     const rr = await api.create('recurring', r);
     saved.recurringId = rr.id; saved.recurringPeriod = ymOf(saved.date); Store.persist();
   }
+  const attachmentsChanged = F.newFiles.length > 0 || F.removedAttachments.length > 0 || F.removed.length > 0;
+  const cloudSync = syncSavedEntryToCloud(F, saved);
+  if (attachmentsChanged) {
+    try {
+      await cloudSync;
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(`Entry saved, but its attachments could not be stored in Supabase: ${detail}`);
+    }
+  } else {
+    void cloudSync.catch(error => {
+      const detail = error instanceof Error ? error.message : String(error);
+      toast(`Entry saved, but cloud sync failed: ${detail}`, 'error');
+    });
+  }
   toast((F.mode === 'edit' ? 'Entry updated' : F.mode === 'confirm' ? 'Recorded ' + F.rec.name : 'Entry saved · ' + money(saved.amount)) + (F.email?.on ? ' · email is being queued' : ''));
-  void syncSavedEntryToCloud(F, saved);
   return saved;
 }
 
@@ -6674,6 +6715,7 @@ async function syncSavedEntryToCloud(F: any, saved: any) {
   }
   } catch (cloudErr: any) {
     console.error('Background cloud sync error:', cloudErr);
+    throw cloudErr;
   }
 }
 async function saveTemplate(F) {
@@ -7083,17 +7125,26 @@ function masterDef(tab) {
   }[tab];
 }
 const permKey = (perm, act) => ['party', 'project'].includes(perm) ? perm + '.' + act : perm + '.edit';
+const masterMatchesSearch = (record, query) => !query || JSON.stringify(record).toLowerCase().includes(query);
 PAGES.masters = {
   title: 'Masters',
   render() {
     const tab = S.master, def = masterDef(tab);
-    const recs = api.list(def.col).filter(def.filter).slice().sort((a, b) => (b.active - a.active) || String(a.code || a.name).localeCompare(String(b.code || b.name)));
+    const allRecs = api.list(def.col).filter(def.filter).slice().sort((a, b) => (b.active - a.active) || String(a.code || a.name).localeCompare(String(b.code || b.name)));
+    const query = String(S.masterSearch || '').trim().toLowerCase();
+    const recs = allRecs.filter(record => masterMatchesSearch(record, query));
     const canAdd = api.can(permKey(def.perm, 'create'));
+    const canDeleteAll = api.me().role === 'owner' && api.can(permKey(def.perm, 'edit')) && recs.length > 0;
+    const tabLabel = MASTER_TABS.find(t => t[0] === tab)[1];
     return `<div class="tabs">${MASTER_TABS.map(([k, l]) => `<button class="${tab === k ? 'on' : ''}" data-act="master-tab" data-tab="${k}">${l}</button>`).join('')}</div>
-    <div class="card"><div class="card-h"><div class="grow"><h3>${MASTER_TABS.find(t => t[0] === tab)[1]}</h3><div class="sub">${recs.filter(r => r.active).length} active${recs.some(r => !r.active) ? ' · ' + recs.filter(r => !r.active).length + ' inactive' : ''}</div></div>
+    <div class="card"><div class="card-h"><div class="grow"><h3>${tabLabel}</h3><div class="sub">${allRecs.filter(r => r.active).length} active${allRecs.some(r => !r.active) ? ' · ' + allRecs.filter(r => !r.active).length + ' inactive' : ''}${query ? ` · Showing ${recs.length} of ${allRecs.length}` : ''}</div></div>
     ${canAdd ? `<button class="btn btn-navy btn-sm" data-act="master-new">${icon('plus')} Add</button>` : `<span class="muted" style="font-size:12px">Only the Owner can change these</span>`}</div>
+    <div class="toolbar" style="padding:12px 16px;align-items:flex-end">
+      <div class="field" style="flex:1;min-width:220px"><label>Search</label><input class="input" data-inp="master-q" value="${esc(S.masterSearch)}" placeholder="Search ${esc(tabLabel.toLowerCase())}..."></div>
+      ${canDeleteAll ? `<button class="btn btn-danger" data-act="master-delete-all" title="Delete the records currently shown in this tab">${icon('trash')} Delete all shown</button>` : ''}
+    </div>
     <div class="tbl-wrap"><table class="tbl"><thead><tr>${def.cols.map(c => `<th>${c[0]}</th>`).join('')}<th class="num">Entries</th><th>Status</th><th></th></tr></thead><tbody>
-    ${recs.map(r => `<tr style="${r.active ? '' : 'opacity:.55'}">${def.cols.map(c => `<td>${c[1](r)}</td>`).join('')}<td class="num">${def.usage(r).length}</td><td><span class="chip ${r.active ? 'inflow' : ''}">${r.active ? 'Active' : 'Inactive'}</span></td><td class="nowrap">${api.can(permKey(def.perm, 'edit')) ? `<button class="icon-btn" title="Edit" data-act="master-edit" data-id="${r.id}">${icon('edit')}</button><button class="icon-btn" title="Delete" data-act="master-delete" data-id="${r.id}" style="color:var(--out);margin-left:4px">${icon('trash')}</button>` : ''}</td></tr>`).join('') || `<tr><td colspan="${def.cols.length + 3}"><div class="empty">Nothing here yet.</div></td></tr>`}
+    ${recs.map(r => `<tr style="${r.active ? '' : 'opacity:.55'}">${def.cols.map(c => `<td>${c[1](r)}</td>`).join('')}<td class="num">${def.usage(r).length}</td><td><span class="chip ${r.active ? 'inflow' : ''}">${r.active ? 'Active' : 'Inactive'}</span></td><td class="nowrap">${api.can(permKey(def.perm, 'edit')) ? `<button class="icon-btn" title="Edit" data-act="master-edit" data-id="${r.id}">${icon('edit')}</button><button class="icon-btn" title="Delete" data-act="master-delete" data-id="${r.id}" style="color:var(--out);margin-left:4px">${icon('trash')}</button>` : ''}</td></tr>`).join('') || `<tr><td colspan="${def.cols.length + 3}"><div class="empty">${query ? 'No matching records.' : 'Nothing here yet.'}</div></td></tr>`}
     </tbody></table></div></div>`;
   },
 };
@@ -7479,14 +7530,16 @@ const ACT = {
   'refresh-fss-transactions': () => { void refreshLedgerFromSupabase(); },
   'edit-fss-transaction': el => {
     const id = String(el.dataset.id);
-    const transaction = ledgerRecords.find((row: any) => String(row.id) === id) ||
-      (Store.data?.entries || []).find((e: any) => String(e.id) === id || String(e.supabase_id) === id);
-    if (!transaction) return toast('Transaction is no longer available. Refresh and try again.', 'error');
-    if (typeof window !== 'undefined' && typeof (window as any).__fssOpenTransactionModal === 'function') {
-      (window as any).__fssOpenTransactionModal(transaction);
-    } else {
-      openEntryForm({ mode: 'edit', entry: transaction });
-    }
+    const transaction = ledgerRecords.find((row: any) => String(row.id) === id || String(row.supabase_id) === id);
+    const transactionIds = new Set([id, transaction?.id, transaction?.supabase_id].filter(Boolean).map(String));
+    const entry = (Store.data?.entries || []).find((candidate: any) =>
+      [candidate.id, candidate.supabase_id, candidate.supabase_fss_transaction_id]
+        .some(entryId => entryId != null && transactionIds.has(String(entryId)))
+    );
+    if (!entry) return toast('Entry is no longer available. Refresh and try again.', 'error');
+    if (!api.can('entry.edit')) return toast('Not allowed for your role', 'error');
+    if (api.isLocked(entry.date)) return toast(monthLabel(ymOf(entry.date), true) + ' is locked.', 'error');
+    openEntryForm({ mode: 'edit', entry });
   },
   'delete-fss-transaction': async el => {
     const id = String(el.dataset.id);
@@ -7691,7 +7744,7 @@ const ACT = {
   'report-tab': el => { S.report = el.dataset.tab; if (S.page === 'reports') render(); },
   'rep-kind': el => { S.reportKind = el.dataset.v; render(); },
   'proj-scope': el => { S.projScope = el.dataset.v; render(); },
-  'master-tab': el => { S.master = el.dataset.tab; render(); },
+  'master-tab': el => { S.master = el.dataset.tab; S.masterSearch = ''; render(); },
   'master-new': () => {
     if (S.master === 'client' && typeof window !== 'undefined' && typeof (window as any).openAddClientModal === 'function') {
       (window as any).openAddClientModal();
@@ -7737,7 +7790,6 @@ const ACT = {
         const sbId = c.supabase_id || (!isNaN(Number(c.id)) ? Number(c.id) : null);
         await (window as any).__supabaseDeleteCategory(sbId || c.name);
       }
-      // Also remove the category from the corresponding Cash Outflow (fss_outflow_*) table
       if (typeof window !== 'undefined') {
         const bucket = String(c.bucket || '').toLowerCase();
         const group = String(c.group || '').toLowerCase();
@@ -7754,11 +7806,8 @@ const ACT = {
           else if (group.includes('professional')) outflowDeleteFn = '__deleteProfessionalAdmin';
         }
         if (outflowDeleteFn && typeof (window as any)[outflowDeleteFn] === 'function') {
-          try {
-            await (window as any)[outflowDeleteFn](c.supabase_id || c.name || c.id);
-          } catch (e) {
-            console.warn('Outflow delete failed:', e);
-          }
+          try { await (window as any)[outflowDeleteFn](c.supabase_id || c.name || c.id); }
+          catch (e) { console.warn('Outflow delete failed:', e); }
         }
       }
       const idx = Store.data.categories.findIndex(x => x.id === c.id);
@@ -7834,20 +7883,78 @@ const ACT = {
     }
     if (typeof window !== 'undefined' && typeof (window as any).__supabaseDeleteEmployee === 'function' && p.kind === 'employee') {
       const sbId = p.supabase_id || (!isNaN(Number(p.id)) ? Number(p.id) : null);
-      if (sbId) {
-        await (window as any).__supabaseDeleteEmployee(sbId);
-      }
+      if (sbId) await (window as any).__supabaseDeleteEmployee(sbId);
     }
     if (typeof window !== 'undefined' && typeof (window as any).__supabaseDeleteOtherParty === 'function' && p.kind === 'other') {
       const sbId = p.supabase_id || (!isNaN(Number(p.id)) ? Number(p.id) : null);
-      if (sbId) {
-        await (window as any).__supabaseDeleteOtherParty(sbId);
-      }
+      if (sbId) await (window as any).__supabaseDeleteOtherParty(sbId);
     }
     const idx = Store.data.parties.findIndex(x => x.id === p.id);
     if (idx >= 0) Store.data.parties.splice(idx, 1);
     Store.persist();
     toast('Deleted ' + p.name);
+    render({ keepScroll: true });
+  },
+  'master-delete-all': async () => {
+    const tab = S.master;
+    const def = masterDef(tab);
+    const query = String(S.masterSearch || '').trim().toLowerCase();
+    const records = api.list(def.col).filter(def.filter).filter(record => masterMatchesSearch(record, query));
+    if (!records.length) return toast('No matching master records to delete');
+    if (api.me().role !== 'owner' || !api.can(permKey(def.perm, 'edit'))) {
+      return toast('Only the Owner can delete all records in this master tab.', 'error');
+    }
+
+    const tabLabel = MASTER_TABS.find(item => item[0] === tab)[1];
+    const confirmation = `DELETE ${tabLabel.toUpperCase()}`;
+    if (!await confirmBox({
+      title: `Delete ${records.length} ${tabLabel.toLowerCase()}?`,
+      body: `This removes only the ${records.length} matching master record${records.length === 1 ? '' : 's'} from this tab. Cashflow entries are not explicitly deleted. If a record is still referenced, Supabase may reject its deletion. Type <b>${esc(confirmation)}</b> to continue.`,
+      ok: 'Delete all shown',
+      danger: true,
+      typed: confirmation
+    })) return;
+
+    let deleted = 0;
+    try {
+      for (const record of records) {
+        const numericId = !isNaN(Number(record.id)) && Number(record.id) > 0 ? Number(record.id) : null;
+        const deleteTargets = {
+          categories: ['__supabaseDeleteCategory', record.supabase_id || numericId || record.name],
+          projects: ['__supabaseDeleteProject', record.supabase_id || numericId || record.code],
+          departments: ['__supabaseDeleteDepartment', record.supabase_id || numericId || record.name],
+          accounts: ['__supabaseDeleteBankAccount', record.supabase_id || numericId || record.name],
+          client: ['__supabaseDeleteClient', record.supabase_id || record.id],
+          vendor: ['__supabaseDeleteVendor', record.supabase_id || record.id],
+          employee: ['__supabaseDeleteEmployee', record.supabase_id || numericId],
+          other: ['__supabaseDeleteOtherParty', record.supabase_id || numericId]
+        }[tab];
+        const deleteFn = typeof window !== 'undefined' && deleteTargets
+          ? (window as any)[deleteTargets[0]]
+          : null;
+        if (!deleteTargets || deleteTargets[1] == null) {
+          throw new Error(`Could not resolve a Supabase identifier for ${record.name || record.code || 'a master record'}.`);
+        }
+        if (typeof deleteFn !== 'function') {
+          throw new Error('Supabase deletion is unavailable. No further master records were deleted.');
+        }
+        const result = await deleteFn(deleteTargets[1]);
+        if (result === false) {
+          throw new Error(`Supabase did not confirm deletion of ${record.name || record.code || tabLabel}.`);
+        }
+
+        const localRows = Store.data[def.col] || [];
+        const index = localRows.findIndex(item => String(item.id) === String(record.id));
+        if (index >= 0) localRows.splice(index, 1);
+        Store.persist();
+        deleted++;
+      }
+      toast(`Deleted ${deleted} ${tabLabel.toLowerCase()}`);
+    } catch (error) {
+      console.error(`Failed to delete all shown ${tabLabel.toLowerCase()}:`, error);
+      Store.persist();
+      toast(`Deleted ${deleted} of ${records.length}. ${error instanceof Error ? error.message : String(error)}`, 'error');
+    }
     render({ keepScroll: true });
   },
   'cf-set': el => { S.cf[el.dataset.k] = el.dataset.v; render({ keepScroll: true }); },
@@ -7934,7 +8041,7 @@ const ACT = {
     const k = btn.dataset.v;
     if (!k) return;
     if (!S.openNavs) {
-      S.openNavs = new Set(['overview', 'sales', 'banking', 'tax', 'admin']);
+      S.openNavs = new Set<string>();
     }
     if (S.openNavs.has(k)) {
       S.openNavs.delete(k);
@@ -8206,7 +8313,10 @@ function bindGlobal() {
     if (!target) return;
     if (!(window as any).__navigationPreferencesReady) {
       ev.preventDefault();
-      toast('Sidebar settings are still loading. Try again in a moment.', 'error');
+      const loadError = (window as any).__navigationPreferencesError;
+      toast(loadError
+        ? `Shared sidebar settings could not be loaded: ${loadError}`
+        : 'Sidebar settings are still loading. Try again in a moment.', 'error');
       return;
     }
     ev.dataTransfer?.setData('text/plain', target.dataset.navId || '');
@@ -8287,6 +8397,7 @@ function bindGlobal() {
       if (t.dataset.inp === 'obq') { S.outbox.q = t.value; const pos = t.selectionStart; render({ keepScroll: true }); const n = $('[data-inp=obq]'); n.focus(); n.setSelectionRange(pos, pos); }
       if (t.dataset.inp === 'oq' || t.dataset.inp === 'pq') { (t.dataset.inp === 'oq' ? S.ord : S.pi).q = t.value; const pos = t.selectionStart; render({ keepScroll: true }); const n = $(`[data-inp=${t.dataset.inp}]`); n.focus(); n.setSelectionRange(pos, pos); }
       if (t.dataset.inp === 'aq') { S.audit.q = t.value; S.audit.page = 0; const pos = t.selectionStart; render(); const n = $('[data-inp=aq]'); n.focus(); n.setSelectionRange(pos, pos); }
+      if (t.dataset.inp === 'master-q') { S.masterSearch = t.value; const pos = t.selectionStart; render({ keepScroll: true }); const n = $('[data-inp=master-q]'); n?.focus(); n?.setSelectionRange(pos, pos); }
     }, 220);
   });
   document.addEventListener('keydown', ev => {
