@@ -84,6 +84,7 @@ function persistedStorageAttachments(attachments: any[] = []): any[] {
     name: attachment.name || attachment.file_name || 'Attachment',
     type: attachment.type || attachment.content_type || '',
     size: Number(attachment.size ?? attachment.file_size_bytes) || 0,
+    bucket: attachment.bucket || null,
     storagePath: attachment.storagePath || attachment.storage_path || attachment.path || null,
     url: attachment.url || null
   })).filter((attachment: any) => attachment.storagePath || attachment.url);
@@ -4962,6 +4963,20 @@ export const SupabaseService = {
       console.error('Exception saving transaction to Supabase:', err);
       throw err;
     }
+  },
+
+  async updateFssTransactionAttachments(transactionId: string, attachments: any[]): Promise<void> {
+    if (!supabase) throw new Error('Supabase is not configured; transaction attachments could not be saved online.');
+    const { data, error } = await supabase
+      .from('fss_table_transactions')
+      .update({ attachments: persistedStorageAttachments(attachments) })
+      .eq('id', transactionId)
+      .select('id')
+      .maybeSingle();
+    if (error) {
+      throw new Error(`Could not save transaction attachments in fss_table_transactions: ${error.message}`);
+    }
+    if (!data) throw new Error(`Could not find transaction "${transactionId}" while saving its attachments.`);
   },
 
   /**

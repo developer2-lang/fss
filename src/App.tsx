@@ -975,7 +975,8 @@ function normalizeStoredAttachments(value: any): any[] {
     storagePath: attachment.storagePath || attachment.storage_path || attachment.path || '',
     url: attachment.url || '',
     type: attachment.type || attachment.content_type || '',
-    size: Number(attachment.size ?? attachment.file_size_bytes) || 0
+    size: Number(attachment.size ?? attachment.file_size_bytes) || 0,
+    bucket: attachment.bucket || ''
   })).filter((attachment: any) => attachment.storagePath || attachment.url);
 }
 
@@ -3059,6 +3060,10 @@ export const App: React.FC = () => {
         return row;
       };
       (window as any).__fssQueryTransactions = (filters: any) => SupabaseService.queryFssTransactions(filters);
+      if (isSupabaseConfigured) {
+        (window as any).__supabaseUpdateTransactionAttachments = (id: string, attachments: any[]) =>
+          SupabaseService.updateFssTransactionAttachments(id, attachments);
+      }
       (window as any).__fssDeleteTransaction = async (id: string) => {
         await SupabaseService.deleteFssTransaction(id);
         (window as any).__excludeLedgerTransactionFromSummary?.(id);
@@ -5002,6 +5007,7 @@ export const App: React.FC = () => {
       delete (window as any).__supabaseDeleteOtherIncomeAttachments;
       delete (window as any).__supabaseSaveOtherIncomeEntry;
       delete (window as any).__supabaseLoadOtherIncomeEntries;
+      delete (window as any).__supabaseUpdateTransactionAttachments;
       delete (window as any).__supabaseDeleteOtherIncomeEntry;
       delete (window as any).__supabaseSaveEmployee;
       delete (window as any).__supabaseDeleteEmployee;

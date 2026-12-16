@@ -6688,6 +6688,20 @@ async function syncSavedEntryToCloud(F: any, saved: any) {
     await deleteRemovedFormAttachments(F, FORM_ATTACHMENT_BUCKET_BY_KIND.other_in);
     delete F._pendingCloudOtherIncomeSaved;
   }
+  const attachmentsChanged = F.newFiles.length > 0 || F.removedAttachments.length > 0 || F.removed.length > 0;
+  const updateTransactionAttachments = typeof window !== 'undefined'
+    ? (window as any).__supabaseUpdateTransactionAttachments
+    : null;
+  if (attachmentsChanged && typeof updateTransactionAttachments === 'function') {
+    const transactionId = saved.supabase_id || saved.supabase_fss_transaction_id;
+    if (!transactionId) {
+      throw new Error('The saved transaction has no Supabase ID, so its attachments could not be linked for reload.');
+    }
+    const attachments = await prepareSupabaseFormAttachments(F, saved);
+    await updateTransactionAttachments(String(transactionId), attachments);
+    saved.attachments = attachments;
+    Store.persist();
+  }
   if (F.email?.on) {
     void finalizeEmail(F.email, {
       entity: 'entries',
