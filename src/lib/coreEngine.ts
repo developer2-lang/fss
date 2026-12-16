@@ -6153,8 +6153,11 @@ function billDateHint(F) {
   const v = F.v, bd = v.billDate || v.date, ym = ymOf(bd || TODAY), locked = (+v.gstRate && typeof gstLocked === 'function' && gstLocked(ym)) || (+v.tdsRate && typeof tdsLocked === 'function' && tdsLocked(ym));
   return locked ? `<span class="out">${monthLabel(ym, true)} is confirmed by the CA</span>` : `${[+v.gstRate && F.showGst ? 'ITC' : '', +v.tdsRate && F.showTds ? 'TDS' : ''].filter(Boolean).join(' & ')} in ${monthLabel(ym, true)}${F.billSet ? '' : ' · same as payment date'}`;
 }
-function manualDateControl(key, value) {
-  return `<div class="manual-date-control"><input class="input manual-date-text" type="text" data-manual-date="${key}" value="${esc(formatManualDate(value || ''))}" placeholder="DD/MM/YYYY" inputmode="numeric" autocomplete="off" aria-label="Date in day/month/year format"><button type="button" class="manual-date-open" data-f-act="open-date" data-k="${key}" aria-label="Choose date" title="Choose date"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M16 3v4M8 3v4M3 10h18"/></svg></button><input class="manual-date-picker" type="date" data-f="${key}" value="${esc(value || '')}" aria-label="Choose date"></div>`;
+function manualDateControl(key, value, form = 'f') {
+  const manualDateAttr = form === 'x' ? 'data-manual-x-date' : 'data-manual-date';
+  const fieldAttr = form === 'x' ? 'data-x' : 'data-f';
+  const actionAttr = form === 'x' ? 'data-x-act' : 'data-f-act';
+  return `<div class="manual-date-control"><input class="input manual-date-text" type="text" ${manualDateAttr}="${key}" value="${esc(formatManualDate(value || ''))}" placeholder="DD/MM/YYYY" inputmode="numeric" autocomplete="off" aria-label="Date in day/month/year format"><button type="button" class="manual-date-open" ${actionAttr}="open-date" data-k="${key}" aria-label="Choose date" title="Choose date"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M16 3v4M8 3v4M3 10h18"/></svg></button><input class="manual-date-picker" type="date" ${fieldAttr}="${key}" value="${esc(value || '')}" aria-label="Choose date"></div>`;
 }
 function taxInvoiceToggle(F) {
   const pi = api.get('pis', F.v.piId); if (!pi || typeof nextInvoiceNo !== 'function' || !api.can('gst.edit')) return '';
@@ -8647,13 +8650,47 @@ function runForm({ title, wide, v, F, bodyFn, onField, onAct, save }) {
   const body = $('#xBody', ov); const draw = () => { body.innerHTML = bodyFn(); };
   F.redraw = draw; draw();
   const set = (el, live) => { const k = el.dataset.x; let val = el.type === 'checkbox' ? el.checked : el.value; if (el.dataset.num !== undefined) val = val === '' ? '' : +val; if (onField(k, val, el, live) !== false && !live) draw(); };
-  body.addEventListener('input', ev => { const el = ev.target.closest('[data-x]'); if (el && el.tagName !== 'SELECT' && el.type !== 'checkbox' && el.type !== 'date') set(el, true); });
-  body.addEventListener('change', ev => { const el = ev.target.closest('[data-x]'); if (el && (el.tagName === 'SELECT' || el.type === 'checkbox' || el.type === 'date')) set(el, false); if (ev.target.classList.contains('xfiles')) { const fs = [...ev.target.files].filter(f => /^image\//.test(f.type) || f.type === 'application/pdf'); F.newFiles.push(...fs); draw(); } });
+  body.addEventListener('input', ev => {
+    const manualDate = ev.target.closest('[data-manual-x-date]');
+    if (manualDate) {
+      const parsed = parseManualDate(manualDate.value);
+      manualDate.setCustomValidity(manualDate.value.trim() && parsed === null ? 'Enter a valid date as DD/MM/YYYY.' : '');
+      return;
+    }
+    const el = ev.target.closest('[data-x]'); if (el && el.tagName !== 'SELECT' && el.type !== 'checkbox' && el.type !== 'date') set(el, true);
+  });
+  body.addEventListener('change', ev => {
+    const manualDate = ev.target.closest('[data-manual-x-date]');
+    if (manualDate) {
+      const parsed = parseManualDate(manualDate.value);
+      if (parsed === null) {
+        manualDate.setCustomValidity('Enter a valid date as DD/MM/YYYY.');
+        return;
+      }
+      manualDate.setCustomValidity('');
+      const picker = body.querySelector(`[data-x="${manualDate.dataset.manualXDate}"]`);
+      if (picker) { picker.value = parsed; set(picker, false); }
+      return;
+    }
+    const el = ev.target.closest('[data-x]'); if (el && (el.tagName === 'SELECT' || el.type === 'checkbox' || el.type === 'date')) set(el, false); if (ev.target.classList.contains('xfiles')) { const fs = [...ev.target.files].filter(f => /^image\//.test(f.type) || f.type === 'application/pdf'); F.newFiles.push(...fs); draw(); }
+  });
   body.addEventListener('dragover', ev => { if (ev.target.closest('.drop')) ev.preventDefault(); });
   body.addEventListener('drop', ev => { if (!ev.target.closest('.drop')) return; ev.preventDefault(); F.newFiles.push(...[...ev.dataTransfer.files].filter(f => /^image\//.test(f.type) || f.type === 'application/pdf')); draw(); });
   ov.addEventListener('click', async ev => {
     const b = ev.target.closest('[data-x-act]'); if (!b) return; const a = b.dataset.xAct;
     if (a === 'close') return ov.remove();
+    if (a === 'open-date') {
+      const picker = body.querySelector(`[data-x="${b.dataset.k}"]`);
+      if (picker) {
+        try {
+          if (typeof picker.showPicker === 'function') picker.showPicker();
+          else picker.click();
+        } catch {
+          picker.click();
+        }
+      }
+      return;
+    }
     if (a === 'pick-file') return $('.xfiles', body).click();
     if (a === 'rm-new') { F.newFiles.splice(+b.dataset.i, 1); return draw(); }
     if (a === 'rm-old') {
@@ -8666,7 +8703,23 @@ function runForm({ title, wide, v, F, bodyFn, onField, onAct, save }) {
       v.attachments = (v.attachments || []).filter(x => x.id !== b.dataset.id);
       return draw();
     }
-    if (a === 'save') { b.disabled = true; try { await save(); ov.remove(); afterWrite(); } catch (err) { F.errs = err.fields || {}; draw(); toast(err.message, 'error'); b.disabled = false; } return; }
+    if (a === 'save') {
+      const dateValues = [...body.querySelectorAll('[data-manual-x-date]')].map(manualDate => ({ manualDate, parsed: parseManualDate(manualDate.value) }));
+      const invalid = dateValues.find(({ manualDate, parsed }) => parsed === null);
+      if (invalid) {
+        invalid.manualDate.setCustomValidity('Enter a valid date as DD/MM/YYYY.');
+        invalid.manualDate.reportValidity();
+        invalid.manualDate.focus();
+        return;
+      }
+      for (const { manualDate, parsed } of dateValues) {
+        manualDate.setCustomValidity('');
+        const key = manualDate.dataset.manualXDate;
+        const picker = body.querySelector(`[data-x="${key}"]`);
+        if (picker) { picker.value = parsed; onField(key, parsed, picker, false); }
+      }
+      b.disabled = true; try { await save(); ov.remove(); afterWrite(); } catch (err) { F.errs = err.fields || {}; draw(); toast(err.message, 'error'); b.disabled = false; } return;
+    }
     onAct && onAct(a, b);
   });
   return ov;
@@ -8725,7 +8778,7 @@ function openOrderForm(id, preset = {}) {
     return `<div class="row" style="margin-bottom:16px"><div class="seg">${Object.keys(ORDER_TYPES).map(t => `<button type="button" class="${v.type === t ? 'on' : ''}" data-x-act="otype" data-v="${t}">${t === 'PO' ? 'PO' : t}</button>`).join('')}</div><span class="muted" style="font-size:12px">${esc(ORDER_TYPES[v.type])}</span></div>
     <div class="fsec"><div class="fsec-h">Order</div><div class="fgrid">
       ${xf(F, 'orderNo', v.type === 'PO' ? 'PO number' : 'Reference', xi(v, 'orderNo', 'placeholder="' + (v.type === 'PO' ? 'Client PO no.' : 'e.g. email date / LOI ref') + '"'))}
-      ${xf(F, 'date', 'Order date', xi(v, 'date', 'type="date"'))}
+      ${xf(F, 'date', 'Order date', manualDateControl('date', v.date, 'x'))}
       ${xf(F, 'clientId', 'Client', `<div class="row" style="flex-wrap:nowrap;gap:6px">${xs('clientId', partyOptions('client', v.clientId, 'Select client'))}<button type="button" class="btn" style="padding:0 10px" title="Add client" data-x-act="new-client">${icon('plus')}</button></div>`)}
       ${F.newProj ? `${xf(F, 'projectId', 'New project code', `<input class="input" data-x="np.code" value="${esc(F.np.code)}" placeholder="e.g. IU-2608">`)}${xf(F, 'np.name', 'New project name', `<input class="input" data-x="np.name" value="${esc(F.np.name)}">`, '', '<a href="#" data-x-act="pick-proj">Pick an existing project instead</a>')}`
         : xf(F, 'projectId', 'Project', xs('projectId', projOptions(v.clientId, v.projectId, v.clientId ? 'Select project' : 'Choose client first')), '', '<a href="#" data-x-act="new-proj">+ Create a new project</a>')}
@@ -8747,7 +8800,7 @@ function openOrderForm(id, preset = {}) {
       <div class="err" id="odTermErr" style="margin-top:6px">${F.errs.terms ? esc(F.errs.terms) : balNeg ? 'Milestones add up to more than the order value' : ''}</div></div>
     <div class="fsec"><div class="fsec-h">Details</div><div class="fgrid">
       ${xf(F, 'scope', 'Scope', `<textarea class="textarea" data-x="scope" rows="2">${esc(v.scope)}</textarea>`, 'span3')}
-      ${xf(F, 'expectedCompletion', 'Expected completion', xi(v, 'expectedCompletion', 'type="date"'))}${orderContactField(F, v)}${xf(F, 'notes', 'Notes', xi(v, 'notes'))}
+      ${xf(F, 'expectedCompletion', 'Expected completion', manualDateControl('expectedCompletion', v.expectedCompletion, 'x'))}${orderContactField(F, v)}${xf(F, 'notes', 'Notes', xi(v, 'notes'))}
       <div class="span3">${attachBlock(v, F)}</div></div></div>`;
   };
   // live refresh without re-rendering the focused input
@@ -8848,7 +8901,7 @@ function openPIForm(id, orderId) {
         ${xf(F, 'milestone', 'Milestone label', xi(v, 'milestone'))}` : ''}</div></div>
     <div class="fsec"><div class="fsec-h">PI</div><div class="fgrid">
       ${xf(F, 'piNo', 'PI number *', xi(v, 'piNo', 'class="input mono"'), '', F.autoNo ? 'Next in series · editable' : '')}
-      ${xf(F, 'date', 'PI date *', xi(v, 'date', 'type="date"'))}${xf(F, 'dueDate', 'Payment due *', xi(v, 'dueDate', 'type="date"'), '', !old && F.dueAuto !== false ? `${creditDays()} days credit for this client` : '')}</div></div>
+      ${xf(F, 'date', 'PI date *', manualDateControl('date', v.date, 'x'))}${xf(F, 'dueDate', 'Payment due *', manualDateControl('dueDate', v.dueDate, 'x'), '', !old && F.dueAuto !== false ? `${creditDays()} days credit for this client` : '')}</div></div>
     <div class="fsec"><div class="fsec-h">Amount</div><div class="fgrid c4">
       ${xf(F, 'taxable', 'Pre-GST value (₹) *', xi(v, 'taxable', 'type="number" data-num step="0.01"'), 'span2')}
       ${xf(F, 'gstRate', 'GST rate', xs('gstRate', opts(GST_RATES.map(r => [r, r + '%']), v.gstRate)))}${xf(F, 'gstAmount', 'GST (₹)', xi(v, 'gstAmount', 'type="number" data-num step="0.01"'), '', 'Auto · editable')}
