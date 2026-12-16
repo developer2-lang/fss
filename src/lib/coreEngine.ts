@@ -1895,6 +1895,7 @@ const S = {
   cf: { by: 'category', period: 'monthly' },
   byAccountCdOpen: true,
   byAccountCdFilter: '',
+  navHiddenOpen: false,
   report: 'parties', reportKind: 'client', projScope: 'all',
   master: 'client', audit: { userId: '', action: '', entity: '', q: '', page: 0 },
 };
@@ -1962,9 +1963,12 @@ function navHTML() {
     const open = S.openNavs.has(k), has = k === cur, sumN = sum(items.filter(it => it[0] !== 'trash'), it => c[it[0]] || 0), warn = items.some(it => it[0] === 'compliance' && c.compliance);
     return `<div class="nav-sec ${open ? 'open' : ''} ${has ? 'has' : ''}" data-nav="${k}" data-nav-id="${k}" draggable="true"><button type="button" class="nav-h" data-act="nav-toggle" data-v="${k}" aria-expanded="${open}">${icon(ic)}<span>${label}</span>${sumN ? `<span class="badge ${warn ? 'warn' : ''} nav-sum">${sumN}</span>` : ''}<svg class="nav-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button><div class="nav-items"><div>${items.filter(([id]) => !hidden.has(id)).map(it => link(it, 'nav-sub')).join('')}</div></div></div>`;
   }).join('');
-  return `${nav}<div class="nav-hide-label" data-nav-hide-zone>hide</div>${hiddenItems.length
-    ? `<div class="nav-hidden-items">${hiddenItems.map(item => `<div class="nav-hidden-item" draggable="true" data-nav-id="${item.id}">${item.label}</div>`).join('')}</div>`
-    : ''}`;
+  const hiddenOpen = Boolean(S.navHiddenOpen);
+  const hiddenNav = `<button type="button" class="nav-hide-label" data-act="nav-toggle-hidden" data-nav-hide-zone aria-expanded="${hiddenOpen}"><span>Hidden pages</span><span class="nav-hide-count">${hiddenItems.length}</span><svg class="nav-hide-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg></button>
+    <div class="nav-hidden-panel ${hiddenOpen ? 'open' : ''}" data-nav-hidden-panel>${hiddenItems.length
+      ? `<div class="nav-hidden-items">${hiddenItems.map(item => `<div class="nav-hidden-item" draggable="true" data-nav-id="${esc(item.id)}"><span>${esc(item.label)}</span><button type="button" class="nav-unhide" data-act="nav-unhide" data-id="${esc(item.id)}" aria-label="Unhide ${esc(item.label)}" title="Unhide">Unhide</button></div>`).join('')}</div>`
+      : ''}<div class="nav-hidden-empty" data-nav-hide-zone>Drop pages here to hide more</div></div>`;
+  return { nav, hiddenNav };
 }
 /* ---- phones: list tables become stacked cards (labels from the header); matrices keep a sticky first column ---- */
 const MATRIX_SEL = '.sticky-first,.td-tbl,.sc-tbl,.perm,.tree,.mx,.gst-3b:not(.tdsp-sum)';
@@ -1985,10 +1989,13 @@ function mobileTables(root) {
 }
 (() => { let q = 0; new MutationObserver(() => { if (q) return; q = requestAnimationFrame(() => { q = 0; document.querySelectorAll('.overlay, .drawer').forEach(mobileTables); }); }).observe(document.documentElement, { childList: true, subtree: true }); })();
 function renderChrome() {
-  $('#nav').innerHTML = navHTML();
+  const navigation = navHTML();
+  $('#nav').innerHTML = navigation.nav;
+  $('#navHidden').innerHTML = navigation.hiddenNav;
   const me = api.me();
   $('#sideFoot').innerHTML = `<div class="who"><div class="avatar ${me.role === 'accountant' ? 'acct' : ''}">${esc(me.name.slice(0, 2).toUpperCase())}</div><div><div style="color:#fff;font-weight:600">${esc(me.name)}</div><div>${ROLES[me.role]} · <a href="#/settings" style="color:var(--gold)">switch</a></div></div></div>`;
   const isMgr = me.role === 'manager';
+  $('#navHidden').classList.toggle('hide', isMgr);
   if (isMgr) $('#nav').innerHTML = `<div class="nav-group">Manager</div><a href="#/targets" class="nav-pin active">${icon('target')}<span>My scorecard</span></a>`;
   $('#addBtn').classList.toggle('hide', !api.can('entry.create')); $('#fab').classList.toggle('hide', !api.can('entry.create')); $('#bottomNav').classList.toggle('hide', isMgr);
   $('#userSelect').innerHTML = api.users().map(u => `<option value="${u.id}"${u.id === me.id ? ' selected' : ''}>${esc(u.name)} (${ROLES[u.role]})</option>`).join('');
@@ -7941,6 +7948,19 @@ const ACT = {
       btn.setAttribute('aria-expanded', String(on));
     }
   },
+  'nav-toggle-hidden': el => {
+    S.navHiddenOpen = !S.navHiddenOpen;
+    el.setAttribute('aria-expanded', String(S.navHiddenOpen));
+    document.querySelector('[data-nav-hidden-panel]')?.classList.toggle('open', S.navHiddenOpen);
+  },
+  'nav-unhide': el => {
+    const hidden = new Set<string>((window as any).__hiddenNavigationItems || []);
+    if (!hidden.delete(el.dataset.id)) return;
+    S.navHiddenOpen = true;
+    const save = (window as any).__saveHiddenNavigationItems;
+    if (typeof save !== 'function') return toast('Could not restore this page because sidebar settings are unavailable.', 'error');
+    void save([...hidden]).catch((error: any) => toast(error?.message || 'Could not restore this page.', 'error'));
+  },
   'open-side': () => { $('#sidebar').classList.add('open'); document.body.insertAdjacentHTML('beforeend', '<div class="drawer-ov side" style="z-index:140" data-act="close-side"></div>'); },
   'close-side': () => { $('#sidebar').classList.remove('open'); $('.drawer-ov.side')?.remove(); },
   'add-entry': () => openEntryForm(),
@@ -8181,12 +8201,12 @@ function bindGlobal() {
   });
   document.addEventListener('dragstart', (ev: DragEvent) => {
     const target = ev.target instanceof Element
-      ? ev.target.closest('#nav a[data-nav-id], #nav .nav-sec[data-nav-id], #nav .nav-hidden-item[data-nav-id]') as HTMLElement | null
+      ? ev.target.closest('#nav a[data-nav-id], #nav .nav-sec[data-nav-id], .nav-hidden-item[data-nav-id]') as HTMLElement | null
       : null;
     if (!target) return;
     if (!(window as any).__navigationPreferencesReady) {
       ev.preventDefault();
-      toast('Shared navigation settings are not available.', 'error');
+      toast('Sidebar settings are still loading. Try again in a moment.', 'error');
       return;
     }
     ev.dataTransfer?.setData('text/plain', target.dataset.navId || '');
@@ -8223,7 +8243,7 @@ function bindGlobal() {
     const hidden = new Set<string>((window as any).__hiddenNavigationItems || []);
     const hideZone = target.closest('[data-nav-hide-zone]');
     const nav = target.closest('#nav');
-    if (hideZone && !hidden.has(draggedId)) hidden.add(draggedId);
+    if (hideZone && !hidden.has(draggedId)) { hidden.add(draggedId); S.navHiddenOpen = true; }
     else if (nav && !hideZone && !target.closest('.nav-hidden-items') && hidden.has(draggedId)) hidden.delete(draggedId);
     else return;
     ev.preventDefault();

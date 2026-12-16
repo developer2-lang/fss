@@ -2807,6 +2807,24 @@ export const App: React.FC = () => {
     let cashflowDebounceTimer: any = null;
     let auditRealtimeChannel: any = null;
     let navigationPreferencesChannel: any = null;
+    const localNavigationPreferencesMessage = 'Hidden pages are saved only in this browser. Apply supabase/migrations/20261216000000_shared_navigation_preferences.sql in Supabase to sync them across devices.';
+    const navigationPreferencesStorageKey = 'iuova-hidden-navigation-items';
+    const readLocalHiddenNavigationItems = () => {
+      try {
+        const saved = JSON.parse(window.localStorage.getItem(navigationPreferencesStorageKey) || '[]');
+        return Array.isArray(saved) ? [...new Set(saved.filter((item: any): item is string => typeof item === 'string'))] : [];
+      } catch (error) {
+        console.warn('Could not read local sidebar preferences:', error);
+        return [];
+      }
+    };
+    const writeLocalHiddenNavigationItems = (items: string[]) => {
+      try {
+        window.localStorage.setItem(navigationPreferencesStorageKey, JSON.stringify(items));
+      } catch (error) {
+        throw new Error(`Could not save hidden pages in this browser: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    };
     (window as any).__reportAccountSummarySyncError = (error: any) => {
       if (!mounted) return;
       setCloudStatus(prev => ({
@@ -2822,40 +2840,71 @@ export const App: React.FC = () => {
       // 1. Boot original application engine
       try {
         await boot();
-        (window as any).__hiddenNavigationItems = [];
-        (window as any).__navigationPreferencesReady = false;
+        (window as any).__hiddenNavigationItems = readLocalHiddenNavigationItems();
+        (window as any).__navigationPreferencesReady = true;
+        (window as any).__navigationPreferencesShared = false;
+        (window as any).__navigationPreferencesVersion = 0;
         (window as any).__saveHiddenNavigationItems = async (items: string[]) => {
-          if (!(window as any).__navigationPreferencesReady) {
-            throw new Error('Shared navigation settings are not available.');
-          }
-          const previous = (window as any).__hiddenNavigationItems || [];
           const next = [...new Set(items.filter(item => typeof item === 'string'))];
+          writeLocalHiddenNavigationItems(next);
           (window as any).__hiddenNavigationItems = next;
+          (window as any).__navigationPreferencesVersion += 1;
           render({ keepScroll: true });
+          if (!(window as any).__navigationPreferencesShared) {
+            setCloudStatus(prev => ({ ...prev, error: localNavigationPreferencesMessage }));
+            return;
+          }
           try {
             await SupabaseService.saveHiddenNavigationItems(next);
+            setCloudStatus(prev => prev.error?.startsWith('Hidden pages are saved only in this browser.')
+              ? { ...prev, error: null }
+              : prev);
           } catch (error) {
-            (window as any).__hiddenNavigationItems = previous;
-            render({ keepScroll: true });
-            throw error;
+            (window as any).__navigationPreferencesShared = false;
+            console.error('Could not sync hidden pages to Supabase:', error);
+            setCloudStatus(prev => ({
+              ...prev,
+              error: `Hidden pages are saved only in this browser. Supabase sync failed: ${error instanceof Error ? error.message : String(error)}`
+            }));
           }
         };
         if (isSupabaseConfigured) {
+          const versionAtLoadStart = (window as any).__navigationPreferencesVersion;
           try {
-            (window as any).__hiddenNavigationItems = await SupabaseService.loadHiddenNavigationItems();
-            (window as any).__navigationPreferencesReady = true;
+            const sharedItems = await SupabaseService.loadHiddenNavigationItems();
+            (window as any).__navigationPreferencesShared = true;
+            if (versionAtLoadStart === (window as any).__navigationPreferencesVersion) {
+              const localItems = readLocalHiddenNavigationItems();
+              const useLocalItems = sharedItems.length === 0 && localItems.length > 0;
+              const items = useLocalItems ? localItems : sharedItems;
+              (window as any).__hiddenNavigationItems = items;
+              writeLocalHiddenNavigationItems(items);
+              if (useLocalItems) await SupabaseService.saveHiddenNavigationItems(items);
+            } else {
+              await SupabaseService.saveHiddenNavigationItems((window as any).__hiddenNavigationItems || []);
+            }
+            setCloudStatus(prev => prev.error?.startsWith('Hidden pages are saved only in this browser.')
+              ? { ...prev, error: null }
+              : prev);
+            render({ keepScroll: true });
           } catch (error) {
-            console.error('Could not load shared navigation settings:', error);
+            (window as any).__navigationPreferencesShared = false;
+            console.warn('Shared sidebar settings unavailable; using this browser’s saved preferences:', error);
             setCloudStatus(prev => ({
               ...prev,
-              error: error instanceof Error ? error.message : String(error)
+              error: `${localNavigationPreferencesMessage} Supabase settings could not be loaded: ${error instanceof Error ? error.message : String(error)}`
             }));
           }
-          if ((window as any).__navigationPreferencesReady) {
+          if ((window as any).__navigationPreferencesShared) {
             try {
               navigationPreferencesChannel = SupabaseService.subscribeToHiddenNavigationItems(
                 (items: string[]) => {
                   (window as any).__hiddenNavigationItems = items;
+                  try {
+                    writeLocalHiddenNavigationItems(items);
+                  } catch (error) {
+                    console.error('Could not cache shared sidebar preferences in this browser:', error);
+                  }
                   render({ keepScroll: true });
                 },
                 (status: string) => {
@@ -4917,6 +4966,8 @@ export const App: React.FC = () => {
       if (cashflowDebounceTimer) clearTimeout(cashflowDebounceTimer);
       delete (window as any).__hiddenNavigationItems;
       delete (window as any).__navigationPreferencesReady;
+      delete (window as any).__navigationPreferencesShared;
+      delete (window as any).__navigationPreferencesVersion;
       delete (window as any).__saveHiddenNavigationItems;
       delete (window as any).__writeSupabaseAuditLog;
       delete (window as any).__refreshSupabaseAuditLogs;
@@ -5060,6 +5111,7 @@ export const App: React.FC = () => {
             </div>
           </div>
           <nav className="nav" id="nav"></nav>
+          <div className="nav-hidden-area" id="navHidden"></div>
           <div className="side-foot" id="sideFoot"></div>
         </aside>
 
