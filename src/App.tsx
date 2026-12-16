@@ -5265,6 +5265,9 @@ export const App: React.FC = () => {
           }}
           onSave={async (id: string | null, input: FssTransactionInput) => {
             let savedRow: any = null;
+            if (fssTransactionToEdit && !id) {
+              throw new Error('Cannot update this transaction because its Supabase ID is missing. Refresh and try again.');
+            }
             if (id) {
               savedRow = await SupabaseService.updateFssTransaction(id, input);
             } else {

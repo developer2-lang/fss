@@ -1508,18 +1508,8 @@ export const SupabaseService = {
       .select('*')
       .maybeSingle();
     if (updateError) throw new Error(`Could not update fss_table_transactions: ${updateError.message}`);
-
-    let savedData = updated;
-    if (!savedData) {
-      const idIsUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
-      const { data, error } = await supabase
-        .from('fss_table_transactions')
-        .insert({ ...(idIsUuid ? { id } : {}), ...canonicalPayload })
-        .select('*')
-        .single();
-      if (error) throw new Error(`Could not save edited transaction to fss_table_transactions: ${error.message}`);
-      savedData = data;
-    }
+    if (!updated) throw new Error('The transaction was not found in Supabase, so no new transaction was created. Refresh and try again.');
+    const savedData = updated;
 
     if (await isFssTransactionsAvailable()) {
       try {
