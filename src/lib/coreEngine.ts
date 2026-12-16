@@ -6,6 +6,7 @@ import {
   SupabaseService,
   VENDOR_PAYMENT_EMAIL_ATTACHMENT_BUCKET
 } from './supabase';
+import { formatManualDate, parseManualDate } from './dateInput';
 
 /* ==========================================================================
    IUOVA CASHFLOW TRACKER — v2.0  (single-file prototype)
@@ -5570,7 +5571,7 @@ export function getCashflowStatementUiRows(): any[] {
 
 /* ============================ ENTRY DRAWER ============================ */
 async function openEntry(id) {
-  const e = api.get('entries', id); if (!e) return;
+  const e = api.get('entries', id) || Store.data.entries.find(entry => String(entry.supabase_id) === String(id)); if (!e) return;
   closeDrawer();
   const locked = api.isLocked(e.date);
   const rec = e.recurringId ? api.get('recurring', e.recurringId) : null;
@@ -5815,7 +5816,19 @@ function openEntryForm({ mode = 'new', entry = null, rec = null, period = null, 
   const firstBank = (api.list('accounts').find(a => a.type === 'bank' && a.active) || api.list('accounts')[0] || {}).id || '';
   const base = { piId: '', type: 'outflow', date: TODAY, categoryId: '', departmentId: '', partyKind: '', partyId: '', projectId: '', description: '', refNo: '', taxable: '', gstType: 'none', gstRate: 0, gstAmount: 0, itc: true, tdsRate: 0, tdsAmount: 0, amount: '', paymentMode: 'NEFT', accountId: firstBank, toAccountId: '', txnRef: '', notes: '', attachments: [] };
   let v;
-  if (entry) { v = JSON.parse(JSON.stringify(entry)); if (mode === 'dup') { delete v.id; v.date = TODAY; v.attachments = []; v.txnRef = ''; v.recurringId = null; v.recurringPeriod = null; } }
+  if (entry) {
+    v = JSON.parse(JSON.stringify(entry));
+    if (mode === 'dup') {
+      delete v.id;
+      [
+        'supabase_id', 'supabase_fss_transaction_id', 'supabase_pay_vendor_id',
+        'supabase_pay_employee_id', 'supabase_tax_statutory_id',
+        'supabase_other_expense_id', 'supabase_client_payment_id',
+        'supabase_other_income_id'
+      ].forEach(key => delete v[key]);
+      v.date = TODAY; v.attachments = []; v.txnRef = ''; v.recurringId = null; v.recurringPeriod = null;
+    }
+  }
   else if (rec) {
     v = { ...base, type: rec.type, categoryId: rec.categoryId, departmentId: rec.departmentId, partyId: rec.partyId, partyKind: (api.get('parties', rec.partyId) || {}).kind || '', projectId: rec.projectId || '', description: rec.description, taxable: rec.taxable, gstType: rec.gstType, gstRate: rec.gstRate, tdsRate: rec.tdsRate, itc: rec.itc !== false, paymentMode: rec.paymentMode, accountId: rec.accountId };
     v.gstAmount = r2(v.taxable * v.gstRate / 100); v.tdsAmount = r2(v.taxable * v.tdsRate / 100);
@@ -5859,7 +5872,7 @@ function openEntryForm({ mode = 'new', entry = null, rec = null, period = null, 
     const box = $('#sumBox', body); if (box) box.innerHTML = summaryHTML(F);
   };
   draw();
-  const setField = (k, val) => {
+  const setField = (k, val, skipRedraw = false) => {
     if (['taxable', 'gstAmount', 'tdsAmount', 'amount', 'gstRate', 'tdsRate', 'dayOfMonth'].includes(k)) val = val === '' ? '' : +val;
     if (k === 'categoryId' && F.kind === 'client' && val === PROJECT_RECEIPTS_OPTION_ID) {
       val = projectReceiptCategoryForDepartment(v.departmentId);
@@ -5901,14 +5914,56 @@ function openEntryForm({ mode = 'new', entry = null, rec = null, period = null, 
     if (k === 'period') { delete v.period; F.period = val; F.auto.description = true; setTaxSub(F, F.sub); redraw = true; }
     if (F.errs[k] && k !== 'date') { delete F.errs[k]; redraw = true; }
     if (k === 'accountId' || k === 'toAccountId' || k === 'paymentMode') redraw = true;
-    if (redraw) draw(); else updateNet();
+    if (skipRedraw && (k === 'date' || k === 'billDate')) {
+      if (k === 'date') {
+        if (!F.billSet) {
+          const billDate = body.querySelector('[data-manual-date="billDate"]');
+          const billPicker = body.querySelector('[data-f="billDate"]');
+          if (billDate) billDate.value = formatManualDate(v.date || '');
+          if (billPicker) billPicker.value = v.date || '';
+        }
+        if (F.kind === 'employee' && F.sub === 'salary' && F.auto.description) {
+          const description = body.querySelector('[data-f="description"]');
+          if (description) description.value = v.description;
+        }
+      }
+      const billDateFieldElement = body.querySelector('[data-manual-date="billDate"]')?.closest('.field');
+      const billDateHintElement = billDateFieldElement?.querySelector('.hint');
+      if (billDateHintElement) billDateHintElement.innerHTML = billDateHint(F);
+    }
+    if (redraw && !skipRedraw) draw(); else updateNet();
   };
-  body.addEventListener('input', ev => { const el = ev.target.closest('[data-f]'); if (!el || el.tagName === 'SELECT' || el.type === 'checkbox' || el.type === 'date') return; setField(el.dataset.f, el.value); });
+  body.addEventListener('input', ev => {
+    const manualDate = ev.target.closest('[data-manual-date]');
+    if (manualDate) {
+      const parsed = parseManualDate(manualDate.value);
+      manualDate.setCustomValidity(manualDate.value.trim() && parsed === null ? 'Enter a valid date as DD/MM/YYYY.' : '');
+      return;
+    }
+    const el = ev.target.closest('[data-f]'); if (!el || el.tagName === 'SELECT' || el.type === 'checkbox' || el.type === 'date') return; setField(el.dataset.f, el.value);
+  });
   body.addEventListener('change', ev => {
+    const manualDate = ev.target.closest('[data-manual-date]');
+    if (manualDate) {
+      const parsed = parseManualDate(manualDate.value);
+      if (parsed === null) {
+        manualDate.setCustomValidity('Enter a valid date as DD/MM/YYYY.');
+        return;
+      }
+      manualDate.setCustomValidity('');
+      const key = manualDate.dataset.manualDate;
+      const picker = body.querySelector(`[data-f="${key}"]`);
+      if (picker) picker.value = parsed;
+      if (F.v[key] !== parsed) setField(key, parsed, true);
+      return;
+    }
     const el = ev.target.closest('[data-f]');
     if (el) { if (el.type === 'checkbox') { v[el.dataset.f] = el.checked; updateNet(); return; } if (el.tagName === 'SELECT' || el.type === 'date') setField(el.dataset.f, el.value); return; }
     const o = ev.target.closest('[data-o]'); if (o) { F[o.dataset.o] = o.type === 'checkbox' ? o.checked : o.value; draw(); return; }
     if (ev.target.id === 'fFiles') addFiles([...ev.target.files]);
+  });
+  body.addEventListener('mousedown', ev => {
+    if (ev.target.closest('.manual-date-open')) ev.preventDefault();
   });
   const addFiles = files => { const ok = files.filter(f => /^image\//.test(f.type) || f.type === 'application/pdf'); if (ok.length < files.length) toast('Only images and PDFs can be attached', 'error'); F.newFiles.push(...ok); draw(); };
   bindEmailEvents(body, () => F.email, draw);
@@ -5919,6 +5974,18 @@ function openEntryForm({ mode = 'new', entry = null, rec = null, period = null, 
     const b = ev.target.closest('[data-f-act]'); if (!b) return;
     const a = b.dataset.fAct; ev.preventDefault();
     if (a === 'close') return ov.remove();
+    if (a === 'open-date') {
+      const picker = body.querySelector(`[data-f="${b.dataset.k}"]`);
+      if (picker) {
+        try {
+          if (typeof picker.showPicker === 'function') picker.showPicker();
+          else picker.click();
+        } catch {
+          picker.click();
+        }
+      }
+      return;
+    }
     if (a === 'kind') { startKind(F, b.dataset.v); F.errs = {}; draw(); const first = $('.ef-main select, .ef-main input', body); first && first.focus(); return; }
     if (a === 'kind-reset') { F.kind = null; F.errs = {}; return draw(); }
     if (a === 'sub') { if (F.kind === 'employee') setEmpSub(F, b.dataset.v); else setTaxSub(F, b.dataset.v); return draw(); }
@@ -5937,6 +6004,21 @@ function openEntryForm({ mode = 'new', entry = null, rec = null, period = null, 
     if (a === 'rm-old') { const attachment = (v.attachments || []).find(x => x.id === b.dataset.id); F.removed.push(b.dataset.id); if (attachment) F.removedAttachments.push(attachment); v.attachments = v.attachments.filter(x => x.id !== b.dataset.id); return draw(); }
     if (a === 'new-party') return quickParty(KIND[F.kind].pk || 'other', p => { setField('partyId', p.id); });
     if (a === 'save' || a === 'save-more') {
+      const manualDates = [...body.querySelectorAll('[data-manual-date]')];
+      for (const manualDate of manualDates) {
+        const parsed = parseManualDate(manualDate.value);
+        if (parsed === null) {
+          manualDate.setCustomValidity('Enter a valid date as DD/MM/YYYY.');
+          manualDate.reportValidity();
+          manualDate.focus();
+          return;
+        }
+        manualDate.setCustomValidity('');
+        const key = manualDate.dataset.manualDate;
+        const picker = body.querySelector(`[data-f="${key}"]`);
+        if (picker) picker.value = parsed;
+        if (F.v[key] !== parsed) setField(key, parsed, true);
+      }
       b.disabled = true;
       try {
         let saved = null;
@@ -6064,8 +6146,15 @@ function setClient(F, id) { const r = _setClient(F, id); applyBankLock(F); retur
 
 /* ---- rendering ---- */
 function billDateField(F, f) {
+  const v = F.v, bd = v.billDate || v.date;
+  return f('billDate', 'Bill date', manualDateControl('billDate', bd || ''), '', billDateHint(F));
+}
+function billDateHint(F) {
   const v = F.v, bd = v.billDate || v.date, ym = ymOf(bd || TODAY), locked = (+v.gstRate && typeof gstLocked === 'function' && gstLocked(ym)) || (+v.tdsRate && typeof tdsLocked === 'function' && tdsLocked(ym));
-  return f('billDate', 'Bill date', `<input class="input" type="date" data-f="billDate" value="${esc(bd || '')}">`, '', locked ? `<span class="out">${monthLabel(ym, true)} is confirmed by the CA</span>` : `${[+v.gstRate && F.showGst ? 'ITC' : '', +v.tdsRate && F.showTds ? 'TDS' : ''].filter(Boolean).join(' & ')} in ${monthLabel(ym, true)}${F.billSet ? '' : ' · same as payment date'}`);
+  return locked ? `<span class="out">${monthLabel(ym, true)} is confirmed by the CA</span>` : `${[+v.gstRate && F.showGst ? 'ITC' : '', +v.tdsRate && F.showTds ? 'TDS' : ''].filter(Boolean).join(' & ')} in ${monthLabel(ym, true)}${F.billSet ? '' : ' · same as payment date'}`;
+}
+function manualDateControl(key, value) {
+  return `<div class="manual-date-control"><input class="input manual-date-text" type="text" data-manual-date="${key}" value="${esc(formatManualDate(value || ''))}" placeholder="DD/MM/YYYY" inputmode="numeric" autocomplete="off" aria-label="Date in day/month/year format"><button type="button" class="manual-date-open" data-f-act="open-date" data-k="${key}" aria-label="Choose date" title="Choose date"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M16 3v4M8 3v4M3 10h18"/></svg></button><input class="manual-date-picker" type="date" data-f="${key}" value="${esc(value || '')}" aria-label="Choose date"></div>`;
 }
 function taxInvoiceToggle(F) {
   const pi = api.get('pis', F.v.piId); if (!pi || typeof nextInvoiceNo !== 'function' || !api.can('gst.edit')) return '';
@@ -6081,7 +6170,7 @@ function formBody(F) {
   }
   const K = KIND[F.kind];
   const f = (k, label, inner, cls = '', hint = '') => `<div class="field ${cls} ${E[k] ? 'has-err' : ''}"><label>${label}</label>${inner}${E[k] ? `<div class="err">${esc(E[k])}</div>` : hint ? `<div class="hint">${hint}</div>` : ''}</div>`;
-  const inp = (k, attrs = '') => `<input class="input" data-f="${k}" value="${esc(v[k] ?? '')}" ${attrs}>`;
+  const inp = (k, attrs = '') => attrs.includes('type="date"') ? manualDateControl(k, v[k] ?? '') : `<input class="input" data-f="${k}" value="${esc(v[k] ?? '')}" ${attrs}>`;
   const sel = (k, options) => `<select class="select" data-f="${k}">${options}</select>`;
   const money_ = (k, label, hint = '', cls = '') => f(k, label, `<div class="ef-money"><span>₹</span><input class="input num" data-f="${k}" value="${esc(v[k] ?? '')}" type="number" step="0.01" min="0" inputmode="decimal" placeholder="0"></div>`, cls, hint);
   const link = (k, label) => `<button type="button" class="ef-link" data-f-act="open" data-k="${k}">${icon('plus').replace('<svg', '<svg style="width:13px;height:13px"')} ${label}</button>`;

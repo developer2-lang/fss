@@ -1,5 +1,6 @@
-import React, { FormEvent, useEffect, useMemo, useState } from 'react';
+import React, { FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { FssTransactionInput } from '../lib/supabase';
+import { formatManualDate, parseManualDate } from '../lib/dateInput';
 
 interface TransactionOption {
   id: string;
@@ -70,11 +71,15 @@ export const SupabaseTransactionModal: React.FC<SupabaseTransactionModalProps> =
   onSave
 }) => {
   const [form, setForm] = useState<TransactionForm>(() => formFromTransaction(transaction));
+  const [dateText, setDateText] = useState(() => formatManualDate(form.transaction_date));
   const [errorMessage, setErrorMessage] = useState('');
   const [isSaving, setIsSaving] = useState(false);
+  const datePickerRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    setForm(formFromTransaction(transaction));
+    const nextForm = formFromTransaction(transaction);
+    setForm(nextForm);
+    setDateText(formatManualDate(nextForm.transaction_date));
     setErrorMessage('');
     setIsSaving(false);
   }, [transaction]);
@@ -97,10 +102,16 @@ export const SupabaseTransactionModal: React.FC<SupabaseTransactionModalProps> =
     event.preventDefault();
     setErrorMessage('');
 
+    const transactionDate = parseManualDate(dateText);
+    if (!transactionDate) {
+      setErrorMessage('Enter a valid transaction date as DD/MM/YYYY.');
+      return;
+    }
+
     const taxable = Number(form.taxable_amount);
     const gst = Number(form.gst_amount || 0);
     const tds = Number(form.tds_amount || 0);
-    if (!form.transaction_date || !form.type || !form.category || !form.description.trim() || !form.account || !form.mode) {
+    if (!form.type || !form.category || !form.description.trim() || !form.account || !form.mode) {
       setErrorMessage('Complete the date, type, category, description, bank account and payment mode.');
       return;
     }
@@ -110,7 +121,7 @@ export const SupabaseTransactionModal: React.FC<SupabaseTransactionModalProps> =
     }
 
     const input: FssTransactionInput = {
-      transaction_date: form.transaction_date,
+      transaction_date: transactionDate,
       type: form.type,
       category: form.category,
       description: form.description.trim(),
@@ -168,6 +179,62 @@ export const SupabaseTransactionModal: React.FC<SupabaseTransactionModalProps> =
       {options.map(option => <option value={option} key={option}>{option}</option>)}
     </select>
   );
+  const transactionDateInput = (
+    <div className="manual-date-control">
+      <input
+        id="fss-txn-transaction_date"
+        className="input manual-date-text"
+        type="text"
+        value={dateText}
+        placeholder="DD/MM/YYYY"
+        inputMode="numeric"
+        autoComplete="off"
+        aria-label="Transaction date in day/month/year format"
+        onChange={event => {
+          const value = event.target.value;
+          const parsed = parseManualDate(value);
+          setDateText(value);
+          if (parsed !== null) setField('transaction_date', parsed);
+        }}
+        disabled={isSaving}
+      />
+      <button
+        type="button"
+        className="manual-date-open"
+        aria-label="Choose transaction date"
+        title="Choose date"
+        disabled={isSaving}
+        onMouseDown={event => event.preventDefault()}
+        onClick={() => {
+          const picker = datePickerRef.current as (HTMLInputElement & { showPicker?: () => void }) | null;
+          if (!picker) return;
+          try {
+            if (typeof picker.showPicker === 'function') picker.showPicker();
+            else picker.click();
+          } catch {
+            picker.click();
+          }
+        }}
+      >
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+          <rect x="3" y="5" width="18" height="16" rx="2" />
+          <path d="M16 3v4M8 3v4M3 10h18" />
+        </svg>
+      </button>
+      <input
+        ref={datePickerRef}
+        className="manual-date-picker"
+        type="date"
+        value={form.transaction_date}
+        aria-label="Choose transaction date"
+        onChange={event => {
+          setField('transaction_date', event.target.value);
+          setDateText(formatManualDate(event.target.value));
+        }}
+        disabled={isSaving}
+      />
+    </div>
+  );
 
   return (
     <div
@@ -193,7 +260,7 @@ export const SupabaseTransactionModal: React.FC<SupabaseTransactionModalProps> =
               </div>
             )}
             <div className="grid g-3">
-              {field('Transaction date', 'transaction_date', input('transaction_date', 'date', true), true)}
+              {field('Transaction date', 'transaction_date', transactionDateInput, true)}
               {field('Type', 'type', (
                 <select
                   id="fss-txn-type"

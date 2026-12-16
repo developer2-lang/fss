@@ -974,14 +974,14 @@ export function convertFssTransactionToLocal(
     if (e.supabase_id && e.supabase_id === tx.id) return true;
     if (e.id === tx.id || e.id === `e_${tx.id}`) return true;
     const ref = tx.reference_number || tx.reference_no;
-    if (ref && e.refNo && normMatchStr(e.refNo) === normMatchStr(ref)) return true;
     const dateMatch = e.date === (tx.transaction_date || tx.date);
     const typeMatch = String(e.type || '').toLowerCase() === String(tx.transaction_type || tx.type || '').toLowerCase();
     const amtMatch = Math.abs((Number(e.taxable) || Number(e.amount) || 0) - (Number(tx.taxable_amount ?? tx.taxable) || Number(tx.net_cash ?? tx.amount) || 0)) < 1;
+    const refMatch = Boolean(ref && e.refNo && normMatchStr(e.refNo) === normMatchStr(ref));
     const eDesc = normMatchStr(e.description);
     const txDesc = normMatchStr(tx.description);
     const descMatch = Boolean(eDesc && txDesc && (eDesc === txDesc || eDesc.includes(txDesc) || txDesc.includes(eDesc)));
-    return dateMatch && typeMatch && amtMatch && descMatch;
+    return dateMatch && typeMatch && amtMatch && (refMatch || descMatch);
   });
   const localId = match ? match.id : (tx.id ? `e_${tx.id}` : `e_${Date.now()}`);
 
@@ -2205,18 +2205,25 @@ export const App: React.FC = () => {
         // Authoritative cloud sync: Keep strictly and only transactions from Supabase fss.fss_table_transactions
         // Discard all phantom mock/seed entries and unbacked records so UI matches Supabase 1:1
         const cloudEntries: any[] = [];
-
-        // 1. Active transactions from fss_table_transactions (and transfers from fss_by_account_transfer)
-        supabaseTransactions.forEach((st: any) => {
-          const entryRecord = convertFssTransactionToLocal(
-            st,
-            Store.data.entries,
+        const claimedLocalEntryIds = new Set<string>();
+        const convertCloudTransaction = (transaction: any) => {
+          const availableEntries = (Store.data.entries || []).filter((entry: any) => !claimedLocalEntryIds.has(String(entry.id)));
+          const converted = convertFssTransactionToLocal(
+            transaction,
+            availableEntries,
             Store.data.parties || [],
             Store.data.projects || [],
             Store.data.departments || [],
             Store.data.categories || [],
             Store.data.accounts || []
           );
+          claimedLocalEntryIds.add(String(converted.id));
+          return converted;
+        };
+
+        // 1. Active transactions from fss_table_transactions (and transfers from fss_by_account_transfer)
+        supabaseTransactions.forEach((st: any) => {
+          const entryRecord = convertCloudTransaction(st);
           cloudEntries.push({
             ...entryRecord,
             supabase_id: st.id,
@@ -2227,15 +2234,7 @@ export const App: React.FC = () => {
 
         // 2. Cancelled transactions from fss_table_transactions for Trash
         (cancelledTransactions || []).forEach((ct: any) => {
-          const deletedEntry = convertFssTransactionToLocal(
-            ct,
-            Store.data.entries,
-            Store.data.parties || [],
-            Store.data.projects || [],
-            Store.data.departments || [],
-            Store.data.categories || [],
-            Store.data.accounts || []
-          );
+          const deletedEntry = convertCloudTransaction(ct);
           cloudEntries.push({
             ...deletedEntry,
             supabase_id: ct.id,
@@ -3784,13 +3783,21 @@ export const App: React.FC = () => {
         }
         let res = null;
         try {
+          const entryToSave = auditAction === 'create'
+            ? entryData
+            : {
+              ...entryData,
+              supabase_id: entryData.supabase_id || auditBefore?.supabase_id || '',
+              supabase_fss_transaction_id: entryData.supabase_fss_transaction_id || auditBefore?.supabase_fss_transaction_id || ''
+            };
           res = await SupabaseService.saveTransaction(
-            entryData,
+            entryToSave,
             Store.data?.parties || [],
             Store.data?.projects || [],
             Store.data?.departments || [],
             Store.data?.categories || [],
-            Store.data?.accounts || []
+            Store.data?.accounts || [],
+            auditAction === 'create' ? 'create' : auditAction ? 'update' : undefined
           );
           if (res) {
             const action = auditAction || (entryData.supabase_id || entryData.supabase_fss_transaction_id ? 'update' : 'create');

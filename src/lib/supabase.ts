@@ -4880,23 +4880,24 @@ export const SupabaseService = {
     projects: any[] = [],
     departments: any[] = [],
     categories: any[] = [],
-    accounts: any[] = []
+    accounts: any[] = [],
+    operation?: 'create' | 'update'
   ): Promise<any> {
     if (!supabase) throw new Error('Supabase is not configured; the transaction could not be saved online.');
     if (entry?.type === 'transfer') {
       return this.saveAccountTransfer(entry, entry.supabase_id || null, accounts);
     }
     try {
-      const payload = this.formatTransactionPayload(entry, parties, projects, departments, categories, accounts);
-      const targetId = String(
+      const payload: Record<string, any> = this.formatTransactionPayload(entry, parties, projects, departments, categories, accounts);
+      const saveOperation = operation || (entry?.supabase_id || entry?.supabase_fss_transaction_id ? 'update' : 'create');
+      const targetId = saveOperation === 'update' ? String(
         entry.supabase_id ||
         entry.supabase_fss_transaction_id ||
         (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(entry.id)) ? entry.id : '')
-      );
-      const transactionId = targetId || (typeof crypto !== 'undefined' && crypto.randomUUID
-        ? crypto.randomUUID()
-        : '');
-      if (transactionId) payload.id = transactionId;
+      ) : '';
+      if (saveOperation === 'update' && !targetId) {
+        throw new Error('Cannot update this transaction because its Supabase ID is missing. Refresh the transaction and try again.');
+      }
 
       let savedRecord: any = null;
       if (targetId) {
@@ -4907,10 +4908,11 @@ export const SupabaseService = {
           .select('*')
           .maybeSingle();
         if (error) throw new Error(`Could not update fss_table_transactions: ${error.message}`);
+        if (!data) throw new Error('The transaction was not found in Supabase, so no new transaction was created. Refresh and try again.');
         savedRecord = data;
-      }
-
-      if (!savedRecord) {
+      } else {
+        const transactionId = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : '';
+        if (transactionId) payload.id = transactionId;
         const { data, error } = await supabase
           .from('fss_table_transactions')
           .insert(payload)
